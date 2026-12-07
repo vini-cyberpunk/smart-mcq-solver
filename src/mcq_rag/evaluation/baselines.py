@@ -15,6 +15,7 @@ from sklearn.model_selection import StratifiedGroupKFold, StratifiedKFold
 from torch.utils.data import DataLoader, TensorDataset
 
 from mcq_rag.evaluation.metrics import compute_mcq_metrics
+from mcq_rag.ingestion.dataset import assign_canonical_clusters
 from mcq_rag.schemas import OPTION_LETTERS, MCQPrediction, MCQQuestion, OptionLetter
 from mcq_rag.utils.seeding import set_global_seed
 from mcq_rag.utils.text import strip_prompt_wrappers
@@ -95,6 +96,8 @@ def evaluate_tfidf_logreg_cv(
     grouped: bool = True,
 ) -> dict[str, float]:
     """Run 5-fold CV for TF-IDF + LogisticRegression under grouped (leak-free) vs leaked splits."""
+    if grouped and any(q.canonical_id is None for q in questions):
+        questions, _ = assign_canonical_clusters(questions)
     labeled = [q for q in questions if q.answer is not None]
     texts = [_combined_text(q) for q in labeled]
     y = np.array([LABEL_TO_IDX[q.answer] for q in labeled if q.answer is not None])
@@ -138,6 +141,104 @@ def evaluate_tfidf_logreg_cv(
     total_s = time.perf_counter() - t0
     metrics = compute_mcq_metrics(oof_questions, oof_preds)
     metrics["total_cv_seconds"] = round(total_s, 3)
+    return metrics
+
+
+def _grouped_cv_splits(
+    questions: list[MCQQuestion],
+    n_splits: int,
+    seed: int,
+) -> tuple[list[MCQQuestion], list[tuple[np.ndarray, np.ndarray]]]:
+    """Canonicalize raw inputs before making deterministic stratified group folds."""
+    canonicalized, _ = assign_canonical_clusters(questions)
+    labeled = [q for q in canonicalized if q.answer is not None]
+    if not labeled:
+        raise ValueError("At least one labeled question is required.")
+    labels = np.array([LABEL_TO_IDX[q.answer] for q in labeled if q.answer is not None])
+    groups = [q.canonical_id or q.question_id for q in labeled]
+    splitter = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+    splits = list(splitter.split(np.zeros(len(labeled)), labels, groups))
+    return labeled, splits
+
+
+def evaluate_tfidf_cosine_cv(
+    questions: list[MCQQuestion],
+    n_splits: int = 5,
+    seed: int = 42,
+) -> dict[str, float]:
+    """Evaluate prompt-to-option TF-IDF similarity with vocabularies fit on each training fold."""
+    labeled, splits = _grouped_cv_splits(questions, n_splits, seed)
+    oof_questions: list[MCQQuestion] = []
+    oof_predictions: list[MCQPrediction] = []
+    started = time.perf_counter()
+
+    for train_idx, val_idx in splits:
+        train_texts = [
+            text
+            for idx in train_idx
+            for text in (
+                strip_prompt_wrappers(labeled[idx].prompt, lowercase=True),
+                *(labeled[idx].options[opt].lower() for opt in OPTION_LETTERS),
+            )
+        ]
+        vectorizer = TfidfVectorizer(stop_words="english", sublinear_tf=True)
+        vectorizer.fit(train_texts)
+        for idx in val_idx:
+            question = labeled[idx]
+            prompt_vec = vectorizer.transform(
+                [strip_prompt_wrappers(question.prompt, lowercase=True)]
+            )
+            option_vecs = vectorizer.transform(
+                [question.options[opt].lower() for opt in OPTION_LETTERS]
+            )
+            scores = cosine_similarity(prompt_vec, option_vecs).ravel()
+            ranked = np.argsort(-scores, kind="stable")[:3]
+            letters = [OPTION_LETTERS[int(i)] for i in ranked]
+            oof_questions.append(question)
+            oof_predictions.append(
+                MCQPrediction(
+                    question_id=question.question_id,
+                    ranked_options=letters,
+                    formatted_top3=" ".join(letters),
+                    parse_method="scorer",
+                )
+            )
+
+    metrics = compute_mcq_metrics(oof_questions, oof_predictions)
+    metrics["total_cv_seconds"] = round(time.perf_counter() - started, 3)
+    return metrics
+
+
+def evaluate_majority_cv(
+    questions: list[MCQQuestion],
+    n_splits: int = 5,
+    seed: int = 42,
+) -> dict[str, float]:
+    """Evaluate the answer-frequency prior out of fold, never fitting on validation labels."""
+    labeled, splits = _grouped_cv_splits(questions, n_splits, seed)
+    oof_questions: list[MCQQuestion] = []
+    oof_predictions: list[MCQPrediction] = []
+    started = time.perf_counter()
+
+    for train_idx, val_idx in splits:
+        counts = Counter(labeled[idx].answer for idx in train_idx)
+        ranked = [opt for opt, _ in counts.most_common()]
+        ranked.extend(opt for opt in OPTION_LETTERS if opt not in ranked)
+        top3 = ranked[:3]
+        for idx in val_idx:
+            question = labeled[idx]
+            oof_questions.append(question)
+            oof_predictions.append(
+                MCQPrediction(
+                    question_id=question.question_id,
+                    ranked_options=top3,
+                    formatted_top3=" ".join(top3),
+                    parse_method="scorer",
+                )
+            )
+
+    metrics = compute_mcq_metrics(oof_questions, oof_predictions)
+    metrics["total_cv_seconds"] = round(time.perf_counter() - started, 3)
     return metrics
 
 
@@ -194,6 +295,8 @@ def evaluate_bilstm_cv(
 ) -> dict[str, float]:
     """Evaluate BiLSTM sequence classifier on grouped vs leaked CV splits (CPU-compatible)."""
     set_global_seed(seed)
+    if grouped and any(q.canonical_id is None for q in questions):
+        questions, _ = assign_canonical_clusters(questions)
     labeled = [q for q in questions if q.answer is not None]
     texts = [
         " <SEP> ".join([strip_prompt_wrappers(q.prompt, lowercase=True), *(q.options[o].lower() for o in OPTION_LETTERS)])

@@ -18,7 +18,7 @@ from mcq_rag.embeddings.embedder import build_embedder
 from mcq_rag.evaluation.metrics import compute_mcq_metrics, compute_retrieval_metrics
 from mcq_rag.evaluation.rag_eval import evaluate_rag_groundedness
 from mcq_rag.evaluation.tracker import ExperimentRecord, ExperimentTracker
-from mcq_rag.generation.providers import build_llm_provider
+from mcq_rag.generation.providers import MockLLMProvider, build_llm_provider
 from mcq_rag.generation.scoring import EvidenceCrossEncoderScorer
 from mcq_rag.ingestion.dataset import (
     load_canonical_questions,
@@ -34,6 +34,7 @@ from mcq_rag.reranking.reranker import (
 )
 from mcq_rag.retrieval.index_store import IndexStore
 from mcq_rag.schemas import MCQQuestion
+from mcq_rag.submission import load_expected_submission_ids, validate_submission_rows
 from mcq_rag.utils.logging import configure_logging
 from mcq_rag.utils.seeding import set_global_seed
 from mcq_rag.workflows.agent_graph import AgenticMCQWorkflow
@@ -290,6 +291,17 @@ def predict(
         "submission.csv"
     ),
     config: Annotated[Path | None, typer.Option("--config", help="Path to YAML config")] = None,
+    sample_submission: Annotated[
+        Path,
+        typer.Option("--sample-submission", help="CSV whose ordered IDs define valid output"),
+    ] = Path("data/raw/sample_submission.csv"),
+    provider: Annotated[
+        str | None,
+        typer.Option(
+            "--provider",
+            help="Override the configured provider (mock runs closed-book and needs no index)",
+        ),
+    ] = None,
     limit: Annotated[int | None, typer.Option("--limit", help="Optional row limit")] = None,
     cache_path: Annotated[Path, typer.Option("--cache-path", help="Incremental cache JSONL")] = Path(
         "artifacts/cache/predict_cache.jsonl"
@@ -302,12 +314,37 @@ def predict(
 ) -> None:
     """Run RAG predictions on an MCQ CSV and export Kaggle-formatted predictions."""
     cfg, _ = load_config(config)
+    if provider is not None:
+        cfg = cfg.model_copy(
+            update={
+                "generation": cfg.generation.model_copy(
+                    update={"provider": provider}
+                )
+            }
+        )
+        if provider not in {
+            "gemini",
+            "groq",
+            "openai_compatible",
+            "huggingface",
+            "cross_encoder_scorer",
+            "mock",
+        }:
+            raise typer.BadParameter(f"Unsupported provider: {provider}")
     configure_logging()
     set_global_seed(cfg.project.seed)
 
     questions = load_mcq_csv(input_csv)
     if limit is not None:
+        if limit < 1:
+            raise typer.BadParameter("--limit must be positive.")
         questions = questions[:limit]
+    expected_ids = load_expected_submission_ids(sample_submission)
+    if len(questions) > len(expected_ids):
+        raise ValueError(
+            f"Input has {len(questions)} rows but sample submission has only {len(expected_ids)} IDs."
+        )
+    expected_ids = expected_ids[: len(questions)]
 
     cache: dict[str, tuple[str, bool]] = {}
     if not no_cache and cache_path.exists():
@@ -315,9 +352,24 @@ def predict(
             for line in fh:
                 if line.strip():
                     rec = json.loads(line)
-                    cache[str(rec["key"])] = (str(rec["formatted_top3"]), bool(rec["is_valid_output"]))
+                    formatted = str(rec["formatted_top3"])
+                    valid = bool(rec["is_valid_output"])
+                    tokens = formatted.split()
+                    if valid and len(tokens) == 3 and len(set(tokens)) == 3 and all(
+                        len(token) == 1 and token in "ABCDE" for token in tokens
+                    ):
+                        cache[str(rec["key"])] = (formatted, valid)
 
-    solver = build_runtime_solver(cfg)
+    mock_mode = cfg.generation.provider == "mock"
+    if mock_mode:
+        solver = SinglePassRAGPipeline(
+            None,
+            None,
+            cfg,
+            llm_provider=MockLLMProvider(model_name=cfg.generation.model_name),
+        )
+    else:
+        solver = build_runtime_solver(cfg)
     output_csv.parent.mkdir(parents=True, exist_ok=True)
     if not no_cache:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -335,7 +387,12 @@ def predict(
                 formatted_top3, is_valid = cache[key]
                 cache_hits += 1
             else:
-                pred = solver.run(q, backfill_for_submission=True)
+                if mock_mode:
+                    pred = solver.run(
+                        q, closed_book=True, backfill_for_submission=True
+                    )
+                else:
+                    pred = solver.run(q, backfill_for_submission=True)
                 formatted_top3 = pred.formatted_top3
                 is_valid = pred.is_valid_output
                 if not no_cache and cache_fh is not None and is_valid:
@@ -366,6 +423,7 @@ def predict(
             f"(updated {cons_stats['rows_updated']} rows)"
         )
 
+    validate_submission_rows(rows_out, expected_ids)
     with output_csv.open("w", encoding="utf-8", newline="") as fh:
         writer = csv.DictWriter(fh, fieldnames=["ID", "Prediction"])
         writer.writeheader()
@@ -375,6 +433,7 @@ def predict(
         f"Saved {len(rows_out)} predictions to {output_csv} "
         f"(cache_hits: {cache_hits}, raw invalid outputs backfilled: {invalid_count})"
     )
+    typer.echo(f"Validated {len(rows_out)} ordered sample IDs and three distinct A-E choices.")
 
 
 @app.command("serve")

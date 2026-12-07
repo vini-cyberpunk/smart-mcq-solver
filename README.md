@@ -10,7 +10,7 @@
 
 ## 1. Project Overview
 
-`rag-mcq-solver` answers five-option scientific and factual multiple-choice questions (`A`–`E`) by retrieving supporting Wikipedia passages via Hybrid search (FAISS dense vectors + BM25Okapi fused with Reciprocal Rank Fusion), reranking candidates with a CrossEncoder, assembling citation-tagged context windows, and ranking the top-3 options (`MAP@3`) using either hosted/local LLMs (Google Gemini, Groq, OpenAI-compatible/Ollama, HuggingFace) or a deterministic CPU-friendly CrossEncoder option scorer.
+`rag-mcq-solver` answers five-option scientific and factual multiple-choice questions (`A`–`E`) by retrieving supporting Wikipedia passages via Hybrid search (FAISS dense vectors + BM25Okapi fused with Reciprocal Rank Fusion), reranking candidates with a CrossEncoder, assembling citation-tagged context windows, and ranking the top-3 options (`MAP@3`) using hosted/local LLMs (Google Gemini via the official `google-genai` SDK, Groq, OpenAI-compatible/Ollama, HuggingFace) or a deterministic CPU-friendly CrossEncoder option scorer.
 
 ## 2. Problem Statement
 
@@ -23,6 +23,8 @@ Auditing the original dataset (`data/raw/train.csv`, 2,000 rows) revealed two co
 ## 3. Features
 
 - **Leak-Free Evaluation Infrastructure:** Canonical clustering + 5-fold `StratifiedGroupKFold` (`data/processed/`), 39 manually verified document-level retrieval qrels (`data/eval/retrieval_qrels.jsonl`), deterministic RAG groundedness metrics, and JSON/Markdown experiment tracking (`artifacts/experiments/`).
+- **Unified Grouped OOF Baselines:** `scripts/evaluate.py` compares a fold-fit majority prior, prompt-option TF-IDF cosine, and TF-IDF + logistic regression on identical canonical grouped folds; reports MAP@3, top-1, recall@3, MRR, and grouping audit details.
+- **Validated Resumable Submissions:** `mcq-rag predict` supports official Gemini, Groq, and explicit mock providers; checkpoints each prediction, resumes valid cached rows, and validates every ordered ID against `sample_submission.csv` plus exactly three distinct A-E choices before writing output.
 - **Restart-Safe Wikipedia Ingestion:** MediaWiki `httpx` client fetching full per-title plain-text extracts with scaffolding-stripped queries, round-robin option-term search allocation, `Retry-After`/429 exponential backoff, JSONL checkpoint caching, incremental `--expand-existing` updates, and full document/URL provenance (`555` docs in `v1`; `651` in `v2`; `673` targeted-gap docs in `v3`, `0` missed queries).
 - **Pluggable Chunking & Hybrid Retrieval:** Benchmarks four chunkers (`legacy_sentence`, `sentence_window`, `recursive_token`, `parent_child`), three dense embedders (`all-MiniLM-L6-v2`, `BAAI/bge-small-en-v1.5`, `intfloat/e5-small-v2`), sparse `BM25Okapi`, Reciprocal Rank Fusion (`k0=60`), option-contrast query expansion, and `dual_fusion` (`0.60*clean + 0.40*option_contrast`) CrossEncoder reranking. Active default `wikipedia_parent_child_v3` indexes `32,080` child chunks (`140w`/`28w` overlap) mapped to `360w` parent windows using incremental sibling-index embedding reuse.
 - **Diverse Multi-Chunk Context & Strict Parsing:** Deduplicated, `min_rerank_score`-filtered (`-0.5`), per-document-capped (`<= 3/doc`, `top_n_context=5`, `<= 1500` words) parent-window `[C1..Ck]` context assembly; rationale-first JSON prompting and balanced-brace JSON extraction with zero silent answer fabrication during evaluation (`invalid_output_rate` and `abstention_rate` tracked explicitly).
@@ -70,7 +72,7 @@ flowchart LR
 | Embeddings & Vector Store | `sentence-transformers`, `faiss-cpu`, `torch` (CPU) | Dense semantic encoding & `IndexFlatIP` search |
 | Sparse & Reranking | `rank-bm25`, `CrossEncoder` | Exact lexical matching, RRF fusion, precision reranking |
 | Orchestration | `langgraph` (`StateGraph`) | Evidence-gated query rewriting & schema repair |
-| Inference Backends | `httpx` (Gemini API, OpenAI-compat/Ollama), `groq`, `transformers` (opt.), `EvidenceCrossEncoderScorer` | Hosted/local LLM generation + deterministic CPU option scoring |
+| Inference Backends | `google-genai` (Gemini structured output), `groq`, `httpx` (OpenAI-compat/Ollama), `transformers` (opt.), `EvidenceCrossEncoderScorer` | Hosted/local LLM generation + deterministic CPU option scoring |
 | Serving & CLI | `fastapi`, `uvicorn`, `typer`, `Dockerfile` | REST API (`/health`, `/ready`, `/solve`) & CLI (`mcq-rag`) |
 
 ## 7. Repository Structure
@@ -99,10 +101,10 @@ rag-mcq-solver/
 │   ├── exploration/              # Original Kaggle exploration notebook
 │   ├── experiments/              # Original RAG Kaggle notebook
 │   └── archive/                  # Historical milestone 1-5 notebooks
-├── scripts/                      # Standalone runners & latency/ablation scripts
+├── scripts/                      # Grouped OOF evaluation, training, latency, and ablation runners
 ├── submission/                   # Versioned Kaggle submission CSVs (v1..v11), leaderboard forensics & README
 ├── src/mcq_rag/                  # Packaged source library (41 typed files: CLI, API, RAG core, DL+RAG, eval)
-└── tests/                        # Unit & offline integration test suite (29 tests)
+└── tests/                        # Unit & offline integration test suite
 ```
 
 ## 8. Installation Instructions
@@ -116,16 +118,17 @@ uv sync --extra dev
 ```
 
 `pyproject.toml` pins `torch` to the official CPU wheel index (`pytorch-cpu`) so development environments avoid multi-gigabyte CUDA downloads. Optional local HuggingFace causal-LM dependencies install via `uv sync --extra local-llm`.
+The separate training dependencies are optional: `uv sync --extra training`. They are not required for CPU inference, mock submissions, or the unit suite.
 
 ## 9. Environment Setup
 
 ```bash
 cp .env.example .env
-# Edit .env to set GEMINI_API_KEY=... (for GeminiProvider), GROQ_API_KEY=... (for GroqProvider),
+# Edit .env to set GEMINI_API_KEY=... (official google-genai SDK), GROQ_API_KEY=... (Groq),
 # or LLM_BASE_URL=http://localhost:11434/v1 (for Ollama)
 ```
 
-`configs/default.yaml` configures `generation.provider: "gemini"` (`gemini-3.5-flash-lite` with 14 RPM sliding-window throttling, `thinking_budget: 512`, `RetryInfo` backoff, `"limit: 0"` instant daily-quota failover through `gemini-3.1-flash-lite` -> `gemini-3.8-flash` -> `gemma-4-26b-a4b-it`). [`configs/experiments/gemini_neon_flagship.yaml`](configs/experiments/gemini_neon_flagship.yaml) targets `gemini-4-neon` first for billed keys while falling back seamlessly on Free Tier keys. For zero-API-key local CPU execution, pass `--config configs/experiments/hybrid_agentic_cpu.yaml` (`EvidenceCrossEncoderScorer`).
+`configs/default.yaml` uses `gemini-3.5-flash-lite` as the Gemini default. Set `generation.model_name` to `gemini-3.8-flash` to opt into that model. Gemini responses use the official SDK's Pydantic structured-output schema; Groq and OpenAI-compatible providers remain independently configurable. For zero-API-key local CPU execution, pass `--config configs/experiments/hybrid_agentic_cpu.yaml` (`EvidenceCrossEncoderScorer`) or use `--provider mock` for deterministic offline smoke tests.
 
 ## 10. Data Preparation
 
@@ -150,6 +153,9 @@ uv run mcq-rag build-index --documents data/knowledge_base/documents_v3_expanded
 ## 12. Evaluation Commands
 
 ```bash
+# Unified leakage-free grouped out-of-fold comparison of closed-book baselines:
+uv run python scripts/evaluate.py --output /tmp/grouped-oof.json
+
 # Run offline unit & integration tests, linter, and static type checks:
 make qa
 
@@ -167,9 +173,23 @@ uv run python scripts/benchmark_latency.py
 uv run python scripts/run_full_ablations.py
 ```
 
+The grouped OOF command keeps all augmented rows but prevents canonical groups from crossing folds. Its prompt-normalization audit and measured baseline scores are documented in [`docs/evaluation.md`](docs/evaluation.md). Closed-book methods do not produce retrieval diagnostics; those are explicitly marked not applicable rather than estimated.
+
 ## 13. Prediction Commands
 
-Generate Kaggle-formatted `ID,Prediction` CSV predictions with crash-resilient incremental caching and exact `(clean_prompt, options A..E)` deduplication (cutting 500 `test.csv` rows to 281 unique queries):
+Generate Kaggle-formatted `ID,Prediction` CSV predictions with per-prediction resume checkpoints. Output is validated against the ordered IDs in `sample_submission.csv` and each row must contain three distinct A-E letters. Use a temporary or artifacts path for tests and mock runs:
+
+```bash
+# Offline end-to-end schema validation; does not need an index, API key, or GPU.
+uv run mcq-rag predict \
+  --input data/raw/test.csv \
+  --sample-submission data/raw/sample_submission.csv \
+  --output /tmp/mock-submission.csv \
+  --cache-path /tmp/mock-predictions.jsonl \
+  --provider mock
+```
+
+For hosted inference, choose an output path deliberately; do not overwrite a valuable submission unintentionally:
 
 ```bash
 # Hosted Gemini Hybrid Agentic RAG + cluster consensus (configs/default.yaml -> submission/):
@@ -190,6 +210,8 @@ uv run mcq-rag predict \
   --output submission.csv \
   --config configs/experiments/hybrid_agentic_cpu.yaml
 ```
+
+The mock provider is for explicit testing only and is not a performance model. `--cache-path` stores resumable predictions; cached values are checked for valid top-3 formatting before reuse.
 
 ## 14. API Usage
 
@@ -229,7 +251,21 @@ docker run -p 8000:8000 -v $(pwd)/data:/app/data rag-mcq-solver
 
 ## 15. Experimental Results
 
-All measurements below were run on an Intel Core i3-1115G4 CPU (4 threads, no GPU, seed `42`). Full tables and hardware metadata live in [`docs/experiments.md`](docs/experiments.md).
+The historical tables below are archival repository results, not results regenerated by this implementation pass. In particular, hosted-model and Kaggle leaderboard entries are not independently revalidated here. The current grouped baseline evaluation was executed with `scripts/evaluate.py` on `data/raw/train.csv` (2,000 rows, 5 folds, seed 42); the normalization details and exact command/output metrics are recorded in [`docs/evaluation.md`](docs/evaluation.md).
+
+### Current Grouped OOF Baselines (executed in this change)
+
+| Method | MAP@3 | Top-1 Accuracy | Recall@3 | MRR |
+|---|---:|---:|---:|---:|
+| Majority prior | 0.4213 | 0.2450 | 0.6590 | 0.4213 |
+| Prompt-option TF-IDF cosine | 0.3325 | 0.1500 | 0.5790 | 0.3325 |
+| TF-IDF + Logistic Regression | 0.3855 | 0.2235 | 0.6110 | 0.3855 |
+
+These are row-level out-of-fold metrics with all 2,000 labeled rows evaluated; canonical groups are kept intact in each fold. `Recall@3` equals `Top-3 Accuracy` for this single-answer task. The prompt normalization produces 252 unique stripped prompt strings, while the separate token-Jaccard canonical grouping merges them into 200 groups; these are different quantities.
+
+### Historical Results (repository records; not regenerated here)
+
+Full tables and prior-run hardware metadata are in [`docs/experiments.md`](docs/experiments.md). Historical leaderboard and RAG scores describe earlier artifacts/configurations and should not be read as a claim about the current grouped OOF evaluation.
 
 ### Non-RAG Baselines: Leakage Exposure vs. True Generalization
 

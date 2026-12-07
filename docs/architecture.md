@@ -49,12 +49,12 @@ flowchart LR
 | `embeddings/` | Dense embedding backends | `SentenceTransformerEmbedder`, `HashingEmbedder` (offline test backend) |
 | `retrieval/` | Vector, lexical, and fusion search | `FAISSRetriever`, `BM25Retriever`, `HybridRetriever`, `IndexStore` (manifest, atomic load, incremental sibling chunk embedding reuse) |
 | `reranking/` | Precision reranking & context building | `CrossEncoderReranker` (`clean_prompt` or `dual_fusion` 0.60/0.40), `NoOpReranker`, `ContextAssembler` (`min_rerank_score` filter + `use_parent_text` promotion) |
-| `generation/` | Prompting, parsing, LLM & scoring backends | `GeminiProvider` (bounded `thinking_budget`/`thinkingLevel`, `limit: 0` failover, 300s cooldown circuit breaker), `GroqProvider`, `OpenAICompatibleProvider`, `HuggingFaceLocalProvider`, `MockLLMProvider`, `EvidenceCrossEncoderScorer`, rationale-first JSON + falsification pairwise verifier & `parse_mcq_output` |
+| `generation/` | Prompting, parsing, LLM & scoring backends | `GoogleGenAIProvider` (official `google-genai` SDK + Pydantic response schema), `GroqProvider`, `OpenAICompatibleProvider`, optional `HuggingFaceLocalProvider`, explicit `MockLLMProvider`, and `EvidenceCrossEncoderScorer`; rationale-first JSON + `parse_mcq_output` |
 | `workflows/` | Pipeline orchestration & consensus | `SinglePassRAGPipeline`, `AgenticMCQWorkflow` (LangGraph `StateGraph` with `_verify_node`), `apply_canonical_cluster_consensus` (`consensus.py`) |
 | `training/` | Deep learning + RAG training & scoring | `DeBERTaRAGMultipleChoiceNet` (`cross-encoder/nli-deberta-v3-small` + cross-option Transformer self-attention), `salient_evidence_window`, `RAGContextCache`, `train_deberta_rag` |
-| `evaluation/` | Metrics, baselines, RAG eval, tracking | `compute_mcq_metrics`, `compute_retrieval_metrics`, `evaluate_rag_groundedness`, `ExperimentTracker` |
+| `evaluation/` | Metrics, baselines, RAG eval, tracking | `compute_mcq_metrics` (including `recall@3`), grouped OOF baselines, `compute_retrieval_metrics`, `evaluate_rag_groundedness`, `ExperimentTracker` |
 | `api/` | Lean HTTP inference service | FastAPI `/health`, `/ready`, `/solve` endpoints |
-| `cli.py` | Developer & user CLI | `mcq-rag` (`audit-data`, `build-index`, `evaluate`, `predict`, `serve`) |
+| `cli.py` | Developer & user CLI | `mcq-rag` (`audit-data`, `build-index`, `evaluate`, `predict`, `serve`); prediction checkpoints resume and final rows are validated against the ordered sample IDs |
 
 ---
 
@@ -67,6 +67,10 @@ Instead of unvalidated `pickle` blobs, persisted indices in `data/knowledge_base
 - `embeddings.npy` — Contiguous `float32` L2-normalized embedding matrix (`(N, D)`).
 - `bm25_corpus.json` — Serialized tokenized sparse corpus metadata rebuilt cleanly into `BM25Okapi`.
 - `manifest.json` — SHA-256 corpus checksum, `embedding_model`, `embedding_dim`, `chunker_strategy`, `chunker_params`, `num_documents`, `num_chunks`, and build timestamp. Loading validates manifest consistency before serving queries.
+
+Prediction checkpoints are append-only JSONL records under `artifacts/cache/` by default (or a user-selected `--cache-path`). Completed rows can be reused after interruption; invalid cached top-3 values are not accepted. The output writer checks that the generated ordered IDs exactly match `sample_submission.csv` and that every prediction contains three distinct letters from A-E before it writes a submission.
+
+The official Gemini backend is selected by `build_llm_provider` for `provider: gemini` and lazily imports `google-genai` when constructing a real client. Its structured response is validated against a Pydantic schema with exactly three distinct choices. `--provider mock` is an explicit offline testing mode and does not require an index or API credentials.
 
 ---
 

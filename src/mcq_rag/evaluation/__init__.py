@@ -1,7 +1,9 @@
 from mcq_rag.evaluation.baselines import (
     evaluate_bilstm_cv,
     evaluate_majority_baseline,
+    evaluate_majority_cv,
     evaluate_tfidf_cosine_baseline,
+    evaluate_tfidf_cosine_cv,
     evaluate_tfidf_logreg_cv,
 )
 from mcq_rag.evaluation.metrics import (
@@ -20,7 +22,9 @@ __all__ = [
     "compute_retrieval_metrics",
     "evaluate_bilstm_cv",
     "evaluate_majority_baseline",
+    "evaluate_majority_cv",
     "evaluate_rag_groundedness",
+    "evaluate_tfidf_cosine_cv",
     "evaluate_tfidf_cosine_baseline",
     "evaluate_tfidf_logreg_cv",
     "score_single_map3",

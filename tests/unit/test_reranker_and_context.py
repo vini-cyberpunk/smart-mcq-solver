@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import httpx
 import pytest
 
@@ -18,7 +20,13 @@ from mcq_rag.generation.parser import (
     parse_pairwise_verify_output,
     validate_citations,
 )
-from mcq_rag.generation.providers import GeminiProvider, GroqProvider, OpenAICompatibleProvider
+from mcq_rag.generation.providers import (
+    GeminiMCQOutput,
+    GeminiProvider,
+    GoogleGenAIProvider,
+    GroqProvider,
+    OpenAICompatibleProvider,
+)
 from mcq_rag.reranking.reranker import ContextAssembler, LexicalOverlapReranker, apply_reranking
 from mcq_rag.schemas import Chunk, MCQPrediction, MCQQuestion, RetrievedChunk
 
@@ -180,6 +188,52 @@ def test_providers_validate_credentials_and_retry() -> None:
     assert '"B"' in resp.content
 
 
+def test_official_google_genai_provider_uses_pydantic_schema() -> None:
+    from google.genai import types
+
+    class FakeModels:
+        def generate_content(self, *, model: str, contents: str, config: object) -> object:
+            assert model == "gemini-3.5-flash-lite"
+            assert "Question" in contents
+            assert isinstance(config, types.GenerateContentConfig)
+            assert config.response_mime_type == "application/json"
+            assert config.response_schema is GeminiMCQOutput
+            return SimpleNamespace(
+                parsed=GeminiMCQOutput(
+                    rationale="Supported by the evidence",
+                    evidence_sufficient=True,
+                    cited_chunk_ids=["C1"],
+                    ranked_options=["C", "A", "B"],
+                ),
+                usage_metadata=SimpleNamespace(
+                    prompt_token_count=12,
+                    candidates_token_count=8,
+                    total_token_count=20,
+                ),
+            )
+
+    class FakeClient:
+        models = FakeModels()
+
+    provider = GoogleGenAIProvider(
+        GenerationConfig(provider="gemini", model_name="gemini-3.5-flash-lite"),
+        EnvSettings(GEMINI_API_KEY="test-gemini-key"),
+        client=FakeClient(),
+    )
+    response = provider.generate(
+        [
+            {"role": "system", "content": "Answer as JSON."},
+            {"role": "user", "content": "Question: What is this?"},
+        ]
+    )
+    assert response.provider_name == "gemini"
+    assert response.total_tokens == 20
+    assert '"ranked_options":["C","A","B"]' in response.content
+
+    with pytest.raises(ValueError, match="distinct"):
+        GeminiMCQOutput(ranked_options=["A", "A", "B"])
+
+
 def test_metrics_and_groundedness_calculations() -> None:
     assert score_single_map3("B", ["A", "B", "C"]) == pytest.approx(0.5)
     assert score_single_map3("B", ["B", "B", "B"]) == pytest.approx(1.0)
@@ -211,6 +265,7 @@ def test_metrics_and_groundedness_calculations() -> None:
     ]
     metrics = compute_mcq_metrics(qs, preds)
     assert metrics["map3"] == pytest.approx(0.25)
+    assert metrics["recall@3"] == pytest.approx(metrics["top3_accuracy"])
     assert metrics["invalid_output_rate"] == pytest.approx(0.5)
     assert metrics["mean_citation_validity"] == pytest.approx(1.0)
 

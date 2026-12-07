@@ -9,6 +9,8 @@ on:
 jobs:
   quality-and-tests:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Check out repository
         uses: actions/checkout@v4

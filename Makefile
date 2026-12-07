@@ -1,4 +1,4 @@
-.PHONY: install dev test lint typecheck audit-data build-index evaluate serve clean
+.PHONY: install dev test lint typecheck audit-data build-index evaluate evaluate-oof serve clean
 
 UV := uv
 
@@ -33,6 +33,9 @@ build-index:
 
 evaluate:
 	$(UV) run python scripts/run_eval.py
+
+evaluate-oof:
+	$(UV) run python scripts/evaluate.py
 
 serve:
 	$(UV) run uvicorn mcq_rag.api.app:create_app --factory --host 0.0.0.0 --port 8000

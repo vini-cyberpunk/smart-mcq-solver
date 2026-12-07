@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
+import csv
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from mcq_rag.cli import _prediction_cache_key, app
 from mcq_rag.config.settings import AppConfig
 from mcq_rag.evaluation.baselines import (
     evaluate_majority_baseline,
+    evaluate_majority_cv,
     evaluate_tfidf_cosine_baseline,
+    evaluate_tfidf_cosine_cv,
     evaluate_tfidf_logreg_cv,
 )
 from mcq_rag.evaluation.tracker import ExperimentRecord, ExperimentTracker
 from mcq_rag.schemas import MCQQuestion
+from mcq_rag.submission import validate_submission_rows
 from mcq_rag.workflows.consensus import apply_canonical_cluster_consensus
 
 
@@ -74,6 +79,92 @@ def test_baselines_and_experiment_tracker(tmp_path: Path) -> None:
     report_txt = report.read_text(encoding="utf-8")
     assert report_txt.count("`unit_exp_1`") == 1
     assert "0.9000" in report_txt
+
+
+def test_grouped_cv_baselines_accept_raw_rows_and_return_recall_at_3() -> None:
+    questions = _make_baseline_questions()
+    questions.extend(
+        [
+            questions[0].model_copy(
+                update={
+                    "question_id": "variant-0",
+                    "prompt": "Choose the correct answer: Topic 0 scientific question about phenomenon_0?",
+                    "canonical_id": None,
+                }
+            ),
+            questions[1].model_copy(
+                update={
+                    "question_id": "variant-1",
+                    "prompt": "Pick the best possible answer: Topic 1 scientific question about phenomenon_1? carefully.",
+                    "canonical_id": None,
+                }
+            ),
+        ]
+    )
+    for evaluator in (evaluate_majority_cv, evaluate_tfidf_cosine_cv):
+        metrics = evaluator(questions, n_splits=3, seed=42)
+        assert metrics["num_questions"] == len(questions)
+        assert 0.0 <= metrics["map3"] <= 1.0
+        assert metrics["recall@3"] == metrics["top3_accuracy"]
+
+
+def test_submission_validator_rejects_bad_ids_and_predictions() -> None:
+    expected = ["1", "2"]
+    valid_rows = [
+        {"ID": "1", "Prediction": "A C E"},
+        {"ID": "2", "Prediction": "B D A"},
+    ]
+    validate_submission_rows(valid_rows, expected)
+    with pytest.raises(ValueError, match="IDs"):
+        validate_submission_rows(list(reversed(valid_rows)), expected)
+    with pytest.raises(ValueError, match="three distinct"):
+        validate_submission_rows(
+            [{"ID": "1", "Prediction": "A A B"}, valid_rows[1]], expected
+        )
+
+
+def test_mock_provider_cli_writes_and_validates_submission_without_index(tmp_path: Path) -> None:
+    input_csv = tmp_path / "test.csv"
+    sample_csv = tmp_path / "sample_submission.csv"
+    output_csv = tmp_path / "mock_submission.csv"
+    with input_csv.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=["id", "prompt", *"ABCDE"])
+        writer.writeheader()
+        for q in _make_baseline_questions()[:2]:
+            writer.writerow(
+                {
+                    "id": q.question_id,
+                    "prompt": q.prompt,
+                    **q.options,
+                }
+            )
+    with sample_csv.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=["ID", "Prediction"])
+        writer.writeheader()
+        writer.writerows(
+            [{"ID": "0", "Prediction": "A B C"}, {"ID": "1", "Prediction": "A B C"}]
+        )
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "predict",
+            "--input",
+            str(input_csv),
+            "--sample-submission",
+            str(sample_csv),
+            "--output",
+            str(output_csv),
+            "--cache-path",
+            str(tmp_path / "resume.jsonl"),
+            "--provider",
+            "mock",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    with output_csv.open(encoding="utf-8", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    validate_submission_rows(rows, ["0", "1"])
 
 
 def test_cli_help_succeeds() -> None:

@@ -19,6 +19,8 @@ htmlcov/
 # Large binary artifacts & built indices (keep tracked configs, processed splits, qrels, and markdown/json reports)
 data/knowledge_base/
 artifacts/cache/
+artifacts/predictions/
+artifacts/models/
 *.npy
 *.faiss
 *.pkl

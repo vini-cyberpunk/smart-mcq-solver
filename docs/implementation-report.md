@@ -85,3 +85,15 @@ All measured results are detailed in [`docs/experiments.md`](experiments.md) and
 ## 8. How to Run Everything
 
 See [`README.md`](../README.md) for full installation, audit, indexing, evaluation, prediction, and FastAPI serving commands.
+
+## 9. Follow-Up Changes and Remaining Work
+
+This follow-up adds and verifies:
+- `recall@3` and canonical-group normalization/split tests.
+- `scripts/evaluate.py`, which runs majority, TF-IDF prompt-option cosine, and TF-IDF + logistic regression on grouped out-of-fold splits. Its executed 5-fold run on the current 2,000-row training CSV reported MAP@3 of `0.4213`, `0.3325`, and `0.3855`, respectively; full metrics are in [`evaluation.md`](evaluation.md).
+- Official `google-genai` structured output using a Pydantic response schema, with `gemini-3.5-flash-lite` as the configured default and `gemini-3.8-flash` as an available model.
+- Ordered sample-ID and prediction-format validation plus resumable prediction checkpoints. The full 500-row mock-provider run wrote to `/tmp`, validated all ordered sample IDs and three distinct A-E choices, and did not overwrite the root submission.
+- Updated docs, lockfile, CI permissions, and configuration for CPU-only testing and optional training dependencies.
+- Reworked [`train_dl_rag.py`](../scripts/train_dl_rag.py) to use `--config`, `--model-dir`, `--context-cache`, `--epochs`, `--seed`, and `--eval-only`; it trains/evaluates the DeBERTa-RAG model in explicit FP32, uses CUDA when available without mixed precision, and writes its checkpoint plus `evaluation_report.json` under the model directory. It no longer reads or writes submission CSVs.
+
+The training entrypoint and offline test suite were linted and tested; the model-training run itself requires the configured DeBERTa checkpoint and retrieval index and was not executed as part of CPU-only validation. Historical notebooks, `data/raw/*`, and the existing root `submission.csv` were left untouched.

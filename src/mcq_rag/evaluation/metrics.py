@@ -93,6 +93,7 @@ def compute_mcq_metrics(
     return {
         "num_questions": float(len(questions)),
         "map3": round(float(np.mean(map3_scores)), 4),
+        "recall@3": round(float(np.mean(top3_hits)), 4),
         "map3_valid_non_abstained": round(
             float(np.mean(valid_map3_scores)) if valid_map3_scores else 0.0, 4
         ),

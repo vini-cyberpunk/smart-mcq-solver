@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from sklearn.model_selection import StratifiedGroupKFold
+
 from mcq_rag.ingestion.dataset import (
     assign_canonical_clusters,
     assign_grouped_folds,
@@ -120,3 +122,34 @@ def test_canonical_clustering_and_grouped_folds_prevent_leakage() -> None:
 
     folds = assign_grouped_folds(clustered, n_splits=2, seed=42)
     assert len(set(folds.values())) == 2
+    labels = [q.answer for q in clustered]
+    groups = [q.canonical_id for q in clustered]
+    splitter = StratifiedGroupKFold(n_splits=2, shuffle=True, random_state=42)
+    for train_idx, val_idx in splitter.split(clustered, labels, groups):
+        assert not ({groups[i] for i in train_idx} & {groups[i] for i in val_idx})
+
+
+def test_normalization_is_casefolded_wrapper_stripping_and_canonical_groups() -> None:
+    options = {letter: f"Option {letter} statement" for letter in "ABCDE"}
+    questions = [
+        MCQQuestion(
+            question_id="a",
+            prompt="What is photon momentum?",
+            options=options,
+            answer="A",
+        ),
+        MCQQuestion(
+            question_id="b",
+            prompt="PICK THE BEST POSSIBLE ANSWER: WHAT IS PHOTON MOMENTUM? CAREFULLY.",
+            options=options,
+            answer="A",
+        ),
+    ]
+    assert strip_prompt_wrappers(questions[0].prompt, lowercase=True) == strip_prompt_wrappers(
+        questions[1].prompt, lowercase=True
+    )
+    clustered, audit = assign_canonical_clusters(questions)
+    assert audit["unique_stripped_prompts"] == 1
+    assert audit["canonical_clusters"] == 1
+    assert audit["mixed_label_clusters"] == 0
+    assert clustered[0].canonical_id == clustered[1].canonical_id

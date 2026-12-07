@@ -319,13 +319,14 @@ class DeBERTaRAGScorer:
             max_length=self.max_length,
             return_tensors="pt",
         )
+        device = next(self.model.parameters()).device
         logits = self.model(
-            enc["input_ids"],
-            enc["attention_mask"],
+            enc["input_ids"].to(device),
+            enc["attention_mask"].to(device),
             num_options=len(OPTION_LETTERS),
             chunks_per_option=self.top_k_chunks,
         )
-        probs = torch.softmax(logits, dim=-1).cpu().numpy()
+        probs = torch.softmax(logits, dim=-1).float().cpu().numpy()
         scores = logits.cpu().numpy()
         ranked = [
             o for _, o in sorted(zip(scores.tolist(), OPTION_LETTERS, strict=True), reverse=True)[:3]
@@ -406,8 +407,9 @@ def train_deberta_rag(
     rng = np.random.default_rng(seed)
 
     tokenizer = AutoTokenizer.from_pretrained(backbone_name)
-    backbone = AutoModelForSequenceClassification.from_pretrained(backbone_name)
-    model = DeBERTaRAGMultipleChoiceNet(backbone)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    backbone = AutoModelForSequenceClassification.from_pretrained(backbone_name).float()
+    model = DeBERTaRAGMultipleChoiceNet(backbone).to(device=device, dtype=torch.float32)
     trainable_cnt, total_cnt = model.freeze_backbone_except_last_n(keep_last_n=keep_last_n_layers)
     logger.info(
         "Initialized DeBERTaRAGMultipleChoiceNet (%s): %d/%d trainable params",
@@ -474,12 +476,14 @@ def train_deberta_rag(
                 return_tensors="pt",
             )
             logits = model(
-                enc["input_ids"],
-                enc["attention_mask"],
+                enc["input_ids"].to(device),
+                enc["attention_mask"].to(device),
                 num_options=len(OPTION_LETTERS),
                 chunks_per_option=top_k_chunks,
             )
-            target = torch.tensor([OPTION_LETTERS.index(q.answer)], dtype=torch.long)
+            target = torch.tensor(
+                [OPTION_LETTERS.index(q.answer)], dtype=torch.long, device=device
+            )
             loss = F.cross_entropy(logits.unsqueeze(0), target, label_smoothing=0.05) / grad_accum_steps
             loss.backward()
             running_loss += float(loss.item()) * grad_accum_steps

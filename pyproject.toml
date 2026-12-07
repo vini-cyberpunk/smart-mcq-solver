@@ -26,6 +26,7 @@ classifiers = [
 dependencies = [
     "faiss-cpu>=1.8.0",
     "fastapi>=0.115.0",
+    "google-genai>=1.30.0",
     "groq>=0.11.0",
     "httpx>=0.27.0",
     "langgraph>=0.2.0",
@@ -55,6 +56,10 @@ dev = [
     "pytest-cov>=5.0.0",
     "ruff>=0.6.0",
     "types-PyYAML>=6.0.12",
+]
+
+training = [
+    "transformers>=4.44.0",
 ]
 
 [project.scripts]

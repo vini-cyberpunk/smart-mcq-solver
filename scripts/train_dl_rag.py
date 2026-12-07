@@ -1,10 +1,9 @@
-"""Train and evaluate the PyTorch DeBERTa-v3 + RAG multiple-choice model and generate submissions."""
+"""Train or evaluate the DeBERTa-RAG model without creating Kaggle submissions."""
 
 from __future__ import annotations
 
-import csv
+import argparse
 import json
-import shutil
 from pathlib import Path
 
 from mcq_rag.config.settings import load_config
@@ -12,28 +11,67 @@ from mcq_rag.embeddings.embedder import build_embedder
 from mcq_rag.ingestion.dataset import load_canonical_questions, load_mcq_csv
 from mcq_rag.reranking.reranker import CrossEncoderReranker
 from mcq_rag.retrieval.index_store import IndexStore
-from mcq_rag.schemas import OPTION_LETTERS, MCQQuestion
 from mcq_rag.training.dl_rag import (
     RAGContextCache,
     evaluate_cached_split,
     train_deberta_rag,
 )
+from mcq_rag.utils.seeding import set_global_seed
 
 
-def _write_sub(path: Path, questions: list[MCQQuestion], top3_map: dict[str, str]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8", newline="") as fh:
-        w = csv.DictWriter(fh, fieldnames=["ID", "Prediction"])
-        w.writeheader()
-        for q in questions:
-            w.writerow({"ID": q.question_id, "Prediction": top3_map[q.question_id]})
+def _positive_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return parsed
+
+
+def _nonnegative_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be a non-negative integer")
+    return parsed
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, default=Path("configs/default.yaml"))
+    parser.add_argument(
+        "--model-dir",
+        type=Path,
+        default=Path("artifacts/models/deberta_v3_rag"),
+        help="Directory for best_model.pt and evaluation_report.json",
+    )
+    parser.add_argument(
+        "--context-cache",
+        type=Path,
+        default=Path("artifacts/cache/rag_contexts_v3.jsonl"),
+    )
+    parser.add_argument("--epochs", type=_positive_int, default=3)
+    parser.add_argument(
+        "--seed",
+        type=_nonnegative_int,
+        default=None,
+        help="Defaults to the seed in --config",
+    )
+    parser.add_argument(
+        "--eval-only",
+        action="store_true",
+        help="Skip training and evaluate the checkpoint already in --model-dir",
+    )
+    return parser
 
 
 def main() -> None:
-    import sys
+    args = build_parser().parse_args()
+    checkpoint_path = args.model_dir / "best_model.pt"
+    if args.eval_only and not checkpoint_path.is_file():
+        raise FileNotFoundError(f"--eval-only requires an existing checkpoint: {checkpoint_path}")
 
-    eval_only = "--eval-only" in sys.argv
-    cfg, _ = load_config("configs/default.yaml")
+    cfg, _ = load_config(args.config)
+    seed = cfg.project.seed if args.seed is None else args.seed
+    set_global_seed(seed)
+
     # Fast clean_prompt top-15 context caching across all splits (~10 min once, zero labels stored)
     cache_cfg = cfg.model_copy(
         update={
@@ -42,103 +80,75 @@ def main() -> None:
         }
     )
 
-    train_grouped = load_mcq_csv(Path("data/processed/train_grouped.csv"))
-    val_grouped = load_mcq_csv(Path("data/processed/val_grouped.csv"))
-    td_grouped = load_mcq_csv(Path("data/processed/test_dev_grouped.csv"))
-    test_qs = load_mcq_csv(Path("data/raw/test.csv"))
-    canonical = load_canonical_questions(Path("data/processed/canonical_questions.jsonl"))
-    val_canon = [q for q, _, sp in canonical if sp == "val"]
-    td_canon = [q for q, _, sp in canonical if sp == "test_dev"]
+    processed_dir = cfg.data.processed_dir
+    train_grouped = load_mcq_csv(processed_dir / "train_grouped.csv")
+    val_grouped = load_mcq_csv(processed_dir / "val_grouped.csv")
+    test_dev_grouped = load_mcq_csv(processed_dir / "test_dev_grouped.csv")
+    canonical = load_canonical_questions(processed_dir / "canonical_questions.jsonl")
+    val_canonical = [q for q, _, split in canonical if split == "val"]
+    test_dev_canonical = [q for q, _, split in canonical if split == "test_dev"]
 
-    ctx_cache = RAGContextCache(Path("artifacts/cache/rag_contexts_v3.jsonl"))
-    all_needed = train_grouped + val_grouped + td_grouped + test_qs
+    ctx_cache = RAGContextCache(args.context_cache)
+    all_needed = train_grouped + val_grouped + test_dev_grouped + val_canonical + test_dev_canonical
     if any(ctx_cache.get(q) is None for q in all_needed):
         embedder = build_embedder(cache_cfg.embedding)
         bundle = IndexStore.load(embedder, cache_cfg)
         reranker = CrossEncoderReranker(cache_cfg.reranking.model_name)
         ctx_cache.populate(all_needed, bundle.hybrid, reranker, cache_cfg)
 
-    model_dir = Path("artifacts/models/deberta_v3_rag")
-    if eval_only and (model_dir / "best_model.pt").exists():
-        summary = {"checkpoint": str(model_dir / "best_model.pt"), "reused": True}
-        prior = Path("artifacts/experiments/dl_deberta_rag_report.json")
-        if prior.exists():
-            summary = json.loads(prior.read_text(encoding="utf-8")).get("training", summary)
+    if args.eval_only:
+        summary = {"checkpoint": str(checkpoint_path), "reused": True}
     else:
         summary = train_deberta_rag(
             train_questions=train_grouped,
-            val_canonical=val_canon,
+            val_canonical=val_canonical,
             context_cache=ctx_cache,
-            output_dir=model_dir,
-            epochs=3,
+            output_dir=args.model_dir,
+            epochs=args.epochs,
             keep_last_n_layers=2,
             grad_accum_steps=8,
+            seed=seed,
         )
 
-    # Reload best checkpoint cleanly for comprehensive split evaluation + test predictions
     import torch
     from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
     from mcq_rag.training.dl_rag import DeBERTaRAGMultipleChoiceNet, DeBERTaRAGScorer
 
-    ckpt = torch.load(model_dir / "best_model.pt", map_location="cpu", weights_only=False)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     tok = AutoTokenizer.from_pretrained(ckpt["backbone_name"])
-    net = DeBERTaRAGMultipleChoiceNet(AutoModelForSequenceClassification.from_pretrained(ckpt["backbone_name"]))
+    backbone = AutoModelForSequenceClassification.from_pretrained(ckpt["backbone_name"])
+    net = DeBERTaRAGMultipleChoiceNet(backbone).to(device=device, dtype=torch.float32)
     net.load_state_dict(ckpt["state_dict"])
-    scorer = DeBERTaRAGScorer(net, tok, top_k_chunks=ckpt["top_k_chunks"], max_length=ckpt["max_length"])
+    scorer = DeBERTaRAGScorer(
+        net.float(),
+        tok,
+        top_k_chunks=ckpt["top_k_chunks"],
+        max_length=ckpt["max_length"],
+    )
 
     eval_report = {
+        "run": {
+            "config": str(args.config),
+            "model_dir": str(args.model_dir),
+            "context_cache": str(args.context_cache),
+            "seed": seed,
+            "epochs": args.epochs,
+            "precision": "float32",
+            "device": str(device),
+            "eval_only": args.eval_only,
+        },
         "training": summary,
-        "val_canonical": evaluate_cached_split(scorer, val_canon, ctx_cache)[0],
+        "val_canonical": evaluate_cached_split(scorer, val_canonical, ctx_cache)[0],
         "val_grouped": evaluate_cached_split(scorer, val_grouped, ctx_cache)[0],
-        "test_dev_canonical": evaluate_cached_split(scorer, td_canon, ctx_cache)[0],
-        "test_dev_grouped": evaluate_cached_split(scorer, td_grouped, ctx_cache)[0],
+        "test_dev_canonical": evaluate_cached_split(scorer, test_dev_canonical, ctx_cache)[0],
+        "test_dev_grouped": evaluate_cached_split(scorer, test_dev_grouped, ctx_cache)[0],
     }
 
-    _, test_top3, test_conf = evaluate_cached_split(scorer, test_qs, ctx_cache)
-    v10_path = Path("submission/v10_dl_deberta_rag.csv")
-    _write_sub(v10_path, test_qs, test_top3)
-
-    # Build DL+LLM RAG ensemble: fuse fine-tuned DeBERTa-v3 RAG with v5, v4, and v2
-    def _read(p: Path) -> dict[str, str]:
-        return {r["ID"].strip(): r["Prediction"].strip() for r in csv.DictReader(p.open(encoding="utf-8"))}
-
-    v5 = _read(Path("submission/v5_flash3_escalated_rag.csv"))
-    v4 = _read(Path("submission/v4_parent_child_v3_gemini_rag.csv"))
-    v2 = _read(Path("submission/v2_parent_child_gemini_rag.csv"))
-
-    v11_top3: dict[str, str] = {}
-    high_conf_overrides = 0
-    for q in test_qs:
-        qid = q.question_id
-        dl_conf = test_conf[qid][0]
-        # Protect Flash-3 escalations (v5 != v4); let confident DL+RAG + v2 override non-escalated ties
-        w_dl = 1.4 if dl_conf >= 0.65 else 0.9
-        w_v5 = 6.0 if v5[qid] != v4[qid] else 1.4
-        sources = [(v5[qid], w_v5), (test_top3[qid], w_dl), (v2[qid], 1.1), (v4[qid], 0.8)]
-        scores = {o: 0.0 for o in OPTION_LETTERS}
-        for pred_str, wt in sources:
-            for r_idx, opt in enumerate(pred_str.split()[:3]):
-                scores[opt] += wt / (r_idx + 1)
-        v5_toks = v5[qid].split()
-        ranked = sorted(
-            OPTION_LETTERS,
-            key=lambda o: (round(scores[o], 9), -(v5_toks.index(o) if o in v5_toks else 9)),
-            reverse=True,
-        )[:3]
-        v11_top3[qid] = " ".join(ranked)
-        if v11_top3[qid][0] != v5[qid][0]:
-            high_conf_overrides += 1
-
-    v11_path = Path("submission/v11_dl_llm_rag_ensemble.csv")
-    _write_sub(v11_path, test_qs, v11_top3)
-    shutil.copyfile(v11_path, Path("submission.csv"))
-
-    eval_report["v10_vs_v5_top1_diffs"] = sum(test_top3[q.question_id][0] != v5[q.question_id][0] for q in test_qs)
-    eval_report["v11_vs_v5_top1_diffs"] = high_conf_overrides
-    Path("artifacts/experiments/dl_deberta_rag_report.json").write_text(
-        json.dumps(eval_report, indent=2), encoding="utf-8"
-    )
+    args.model_dir.mkdir(parents=True, exist_ok=True)
+    report_path = args.model_dir / "evaluation_report.json"
+    report_path.write_text(json.dumps(eval_report, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(eval_report, indent=2))
 
 

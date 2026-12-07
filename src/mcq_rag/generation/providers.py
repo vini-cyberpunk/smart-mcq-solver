@@ -11,8 +11,10 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 import httpx
+from pydantic import BaseModel, Field, field_validator
 
 from mcq_rag.config.settings import EnvSettings, GenerationConfig
+from mcq_rag.schemas import OptionLetter
 from mcq_rag.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -60,6 +62,105 @@ class LLMProvider(Protocol):
 
     def generate(self, messages: list[dict[str, str]], json_mode: bool = True) -> LLMResponse:
         """Execute chat completion and return normalized response + usage metrics."""
+
+
+class GeminiMCQOutput(BaseModel):
+    """Pydantic schema supplied directly to Google's structured-output API."""
+
+    rationale: str = ""
+    evidence_sufficient: bool = True
+    cited_chunk_ids: list[str] = Field(default_factory=list)
+    ranked_options: list[OptionLetter] = Field(min_length=3, max_length=3)
+
+    @field_validator("ranked_options")
+    @classmethod
+    def require_distinct_options(cls, value: list[OptionLetter]) -> list[OptionLetter]:
+        if len(set(value)) != 3:
+            raise ValueError("ranked_options must contain three distinct option letters")
+        return value
+
+
+class GoogleGenAIProvider:
+    """Gemini provider using the official google-genai SDK and Pydantic JSON schema."""
+
+    provider_name = "gemini"
+
+    def __init__(
+        self,
+        config: GenerationConfig,
+        env: EnvSettings,
+        *,
+        client: Any | None = None,
+    ) -> None:
+        api_key = env.gemini_api_key or env.google_api_key
+        if not api_key and client is None:
+            raise ValueError(
+                "GEMINI_API_KEY (or GOOGLE_API_KEY) is not set. Add it to .env or export it before using Gemini."
+            )
+        self.config = config
+        self.model_name = config.model_name
+        if client is None:
+            from google import genai
+
+            client = genai.Client(api_key=api_key, http_options={"timeout": int(config.timeout_seconds * 1000)})
+        self.client = client
+
+    def generate(self, messages: list[dict[str, str]], json_mode: bool = True) -> LLMResponse:
+        from google.genai import types
+
+        system_instruction = "\n\n".join(
+            message["content"] for message in messages if message["role"] == "system"
+        )
+        contents = "\n\n".join(
+            f"{message['role'].upper()}:\n{message['content']}"
+            for message in messages
+            if message["role"] != "system"
+        )
+        config: dict[str, Any] = {
+            "temperature": self.config.temperature,
+            "max_output_tokens": self.config.max_tokens,
+        }
+        if system_instruction:
+            config["system_instruction"] = system_instruction
+        if json_mode:
+            config["response_mime_type"] = "application/json"
+            config["response_schema"] = GeminiMCQOutput
+        started = time.perf_counter()
+        response = self.client.models.generate_content(
+            model=self.model_name,
+            contents=contents,
+            config=types.GenerateContentConfig(**config),
+        )
+        latency_ms = (time.perf_counter() - started) * 1000.0
+        parsed = getattr(response, "parsed", None)
+        if json_mode:
+            if parsed is None:
+                text = str(getattr(response, "text", "") or "").strip()
+                parsed = GeminiMCQOutput.model_validate_json(text)
+            else:
+                parsed = GeminiMCQOutput.model_validate(parsed)
+            content = parsed.model_dump_json()
+        else:
+            content = str(getattr(response, "text", "") or "").strip()
+        usage = getattr(response, "usage_metadata", None)
+        prompt_tokens = int(getattr(usage, "prompt_token_count", 0) or 0)
+        completion_tokens = int(getattr(usage, "candidates_token_count", 0) or 0)
+        total_tokens = int(
+            getattr(usage, "total_token_count", prompt_tokens + completion_tokens)
+            or prompt_tokens + completion_tokens
+        )
+        return LLMResponse(
+            content=content,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens,
+            latency_ms=latency_ms,
+            estimated_cost_usd=estimate_cost_usd(
+                self.model_name, prompt_tokens, completion_tokens
+            ),
+            model_name=self.model_name,
+            provider_name=self.provider_name,
+        )
 
 
 class GroqProvider:
@@ -636,7 +737,7 @@ class MockLLMProvider:
 def build_llm_provider(config: GenerationConfig, env: EnvSettings) -> LLMProvider:
     """Instantiate configured chat-completion provider."""
     if config.provider == "gemini":
-        return GeminiProvider(config=config, env=env)
+        return GoogleGenAIProvider(config=config, env=env)
     if config.provider == "groq":
         return GroqProvider(config=config, env=env)
     if config.provider == "openai_compatible":
