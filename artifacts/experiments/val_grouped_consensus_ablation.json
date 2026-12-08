@@ -1,0 +1,33 @@
+{
+  "elapsed_s": 682.0,
+  "num_questions": 396,
+  "unique_prompts": 130,
+  "clean_scorer": {
+    "map3": 0.5274,
+    "top1": 0.3687,
+    "semantic_agree": 0.8895
+  },
+  "clean_plus_consensus": {
+    "map3": 0.5303,
+    "top1": 0.3687,
+    "semantic_agree": 0.8944
+  },
+  "dual_scorer": {
+    "map3": 0.5316,
+    "top1": 0.3687,
+    "semantic_agree": 0.8895
+  },
+  "dual_plus_consensus": {
+    "map3": 0.5303,
+    "top1": 0.3687,
+    "semantic_agree": 0.8944
+  },
+  "clean_consensus_stats": {
+    "clusters": 39,
+    "rows_updated": 33
+  },
+  "dual_consensus_stats": {
+    "clusters": 39,
+    "rows_updated": 38
+  }
+}

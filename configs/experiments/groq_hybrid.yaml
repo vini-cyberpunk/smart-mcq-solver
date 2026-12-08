@@ -1,0 +1,38 @@
+# Optional Groq hosted inference preset (requires GROQ_API_KEY in .env)
+data:
+  index_name: "wikipedia_hybrid_v1"
+
+chunking:
+  strategy: "recursive_token"
+  chunk_words: 160
+  overlap_words: 32
+
+embedding:
+  backend: "sentence_transformer"
+  model_name: "sentence-transformers/all-MiniLM-L6-v2"
+  query_prefix: ""
+  passage_prefix: ""
+
+retrieval:
+  mode: "hybrid"
+  query_mode: "option_contrast"
+  dense_top_k: 20
+  bm25_top_k: 20
+  fusion_top_k: 15
+  rrf_k: 60
+
+reranking:
+  enabled: true
+  model_name: "cross-encoder/ms-marco-MiniLM-L-6-v2"
+  top_n_context: 4
+  max_chunks_per_doc: 2
+  max_context_words: 700
+
+generation:
+  provider: "groq"
+  model_name: "llama-3.1-8b-instant"
+
+workflow:
+  mode: "agentic"
+  evidence_score_threshold: 2.0
+  max_rewrites: 1

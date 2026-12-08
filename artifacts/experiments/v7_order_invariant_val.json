@@ -1,0 +1,173 @@
+{
+  "experiment_id": "v7_order_invariant_val",
+  "timestamp": "2026-12-02T14:01:13.928353+00:00",
+  "dataset_version": "canonical_v1",
+  "split_name": "val",
+  "num_questions": 39,
+  "embedding_model": "sentence-transformers/all-MiniLM-L6-v2",
+  "chunking_strategy": "parent_child",
+  "retrieval_method": "hybrid+option_contrast",
+  "reranker_model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
+  "generation_model": "gemini-3.1-flash-lite",
+  "workflow_mode": "agentic",
+  "metrics": {
+    "num_questions": 39.0,
+    "map3": 0.9573,
+    "map3_valid_non_abstained": 0.9573,
+    "top1_accuracy": 0.9231,
+    "top3_accuracy": 1.0,
+    "mrr": 0.9402,
+    "invalid_output_rate": 0.0,
+    "abstention_rate": 0.0,
+    "mean_citation_validity": 1.0,
+    "query_rewrite_rate": 0.0,
+    "mean_latency_ms": 18621.96,
+    "p50_latency_ms": 7063.51,
+    "p95_latency_ms": 62152.6,
+    "total_prompt_tokens": 120495.0,
+    "total_completion_tokens": 10034.0,
+    "total_tokens": 130529.0,
+    "total_cost_usd": 0.016063,
+    "faithfulness_lexical_support": 0.5385,
+    "context_relevance_coverage": 0.881,
+    "answer_relevance_overlap": 0.8245,
+    "citation_groundedness": 1.0,
+    "evidence_sufficiency_rate": 0.9487,
+    "num_qrel_queries": 39.0,
+    "recall@1": 0.688,
+    "precision@1": 0.9231,
+    "hit_rate@1": 0.9231,
+    "ndcg@1": 0.9231,
+    "recall@3": 0.9103,
+    "precision@3": 0.453,
+    "hit_rate@3": 0.9744,
+    "ndcg@3": 0.902,
+    "recall@5": 0.9188,
+    "precision@5": 0.2769,
+    "hit_rate@5": 0.9744,
+    "ndcg@5": 0.9072,
+    "recall@10": 0.9188,
+    "precision@10": 0.1385,
+    "hit_rate@10": 0.9744,
+    "ndcg@10": 0.9072,
+    "recall@15": 0.9188,
+    "precision@15": 0.0923,
+    "hit_rate@15": 0.9744,
+    "ndcg@15": 0.9072
+  },
+  "execution_time_s": 755.744,
+  "hardware_info": {
+    "os": "Linux-7.0.0-44-generic-x86_64-with-glibc2.43",
+    "machine": "x86_64",
+    "processor": "unknown",
+    "cpu_count": 4,
+    "python_version": "3.12.14",
+    "cuda_available": false
+  },
+  "config_snapshot": {
+    "project": {
+      "name": "rag-mcq-solver",
+      "seed": 42
+    },
+    "data": {
+      "raw_train_path": "data/raw/train.csv",
+      "raw_test_path": "data/raw/test.csv",
+      "sample_submission_path": "data/raw/sample_submission.csv",
+      "processed_dir": "data/processed",
+      "eval_qrels_path": "data/eval/retrieval_qrels.jsonl",
+      "knowledge_base_dir": "data/knowledge_base",
+      "index_name": "wikipedia_parent_child_v3"
+    },
+    "wikipedia": {
+      "language": "en",
+      "user_agent": "rag-mcq-solver/0.4 (https://github.com/vini-cyberpunk/rag-mcq-solver)",
+      "results_limit": 5,
+      "cache_path": "data/knowledge_base/wiki_cache_v2.jsonl",
+      "max_retries": 5,
+      "timeout_seconds": 15.0,
+      "request_delay_seconds": 0.5
+    },
+    "chunking": {
+      "strategy": "parent_child",
+      "sentences_per_chunk": 4,
+      "sentence_overlap": 1,
+      "chunk_words": 140,
+      "overlap_words": 28,
+      "parent_words": 360,
+      "max_words": 220
+    },
+    "embedding": {
+      "backend": "sentence_transformer",
+      "model_name": "sentence-transformers/all-MiniLM-L6-v2",
+      "query_prefix": "Represent this sentence for searching relevant passages: ",
+      "passage_prefix": "",
+      "batch_size": 32,
+      "normalize": true,
+      "hashing_dim": 384
+    },
+    "retrieval": {
+      "mode": "hybrid",
+      "query_mode": "option_contrast",
+      "dense_top_k": 40,
+      "bm25_top_k": 40,
+      "fusion_top_k": 25,
+      "rrf_k": 60,
+      "dense_weight": 1.0,
+      "bm25_weight": 1.0
+    },
+    "reranking": {
+      "enabled": true,
+      "model_name": "cross-encoder/ms-marco-MiniLM-L-6-v2",
+      "rerank_query_mode": "dual_fusion",
+      "dual_clean_weight": 0.6,
+      "top_n_context": 5,
+      "max_chunks_per_doc": 3,
+      "max_context_words": 1500,
+      "min_rerank_score": -0.5,
+      "use_parent_text": true
+    },
+    "generation": {
+      "provider": "gemini",
+      "model_name": "gemini-3.1-flash-lite",
+      "temperature": 0.0,
+      "max_tokens": 1536,
+      "timeout_seconds": 45.0,
+      "max_retries": 6,
+      "requests_per_minute": 14.0,
+      "thinking_budget": 512,
+      "fallback_models": [
+        "gemini-3.1-flash-lite-preview",
+        "gemini-3.5-flash-lite",
+        "gemini-flash-lite-latest",
+        "gemini-robotics-er-2-preview",
+        "gemini-3.8-flash",
+        "gemma-4-26b-a4b-it"
+      ],
+      "base_url": null
+    },
+    "workflow": {
+      "mode": "agentic",
+      "evidence_score_threshold": 2.0,
+      "max_rewrites": 1,
+      "max_repairs": 1,
+      "abstain_on_low_evidence": false,
+      "enable_pairwise_verifier": true,
+      "verify_score_threshold": 6.5,
+      "verify_option_jaccard": 0.9,
+      "require_order_invariant_verify": true,
+      "verifier_min_confidence": "high"
+    },
+    "evaluation": {
+      "seed": 42,
+      "n_splits": 5,
+      "retrieval_ks": [
+        1,
+        3,
+        5,
+        10,
+        15
+      ]
+    }
+  },
+  "notes": ""
+}

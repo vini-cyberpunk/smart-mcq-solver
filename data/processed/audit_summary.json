@@ -1,0 +1,32 @@
+{
+  "seed": 42,
+  "n_splits": 5,
+  "train_audit": {
+    "raw_rows": 2000,
+    "unique_raw_prompts": 1758,
+    "unique_stripped_prompts": 252,
+    "canonical_clusters": 200,
+    "min_cluster_size": 3,
+    "median_cluster_size": 10,
+    "max_cluster_size": 21,
+    "mixed_label_clusters": 0,
+    "max_inter_cluster_jaccard": 0.3
+  },
+  "test_audit": {
+    "test_rows": 500,
+    "unique_raw_test_prompts": 492,
+    "unique_stripped_test_prompts": 228,
+    "matched_train_canonical_clusters": 200,
+    "min_best_jaccard_to_train": 0.8269
+  },
+  "grouped_full_split_rows": {
+    "train": 1206,
+    "test_dev": 398,
+    "val": 396
+  },
+  "canonical_split_counts": {
+    "train": 121,
+    "test_dev": 40,
+    "val": 39
+  }
+}

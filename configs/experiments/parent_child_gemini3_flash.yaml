@@ -1,0 +1,83 @@
+project:
+  name: "rag-mcq-solver"
+  seed: 42
+
+data:
+  raw_train_path: "data/raw/train.csv"
+  raw_test_path: "data/raw/test.csv"
+  sample_submission_path: "data/raw/sample_submission.csv"
+  processed_dir: "data/processed"
+  eval_qrels_path: "data/eval/retrieval_qrels.jsonl"
+  knowledge_base_dir: "data/knowledge_base"
+  index_name: "wikipedia_parent_child_v3"
+
+wikipedia:
+  language: "en"
+  user_agent: "rag-mcq-solver/0.3 (https://github.com/vini-cyberpunk/rag-mcq-solver)"
+  results_limit: 5
+  cache_path: "data/knowledge_base/wiki_cache_v2.jsonl"
+  max_retries: 5
+  timeout_seconds: 15.0
+  request_delay_seconds: 0.5
+
+chunking:
+  strategy: "parent_child"
+  sentences_per_chunk: 4
+  sentence_overlap: 1
+  chunk_words: 140
+  overlap_words: 28
+  parent_words: 360
+  max_words: 220
+
+embedding:
+  backend: "sentence_transformer"
+  model_name: "sentence-transformers/all-MiniLM-L6-v2"
+  batch_size: 32
+  normalize: true
+
+retrieval:
+  mode: "hybrid"
+  query_mode: "option_contrast"
+  dense_top_k: 40
+  bm25_top_k: 40
+  fusion_top_k: 25
+  rrf_k: 60
+  dense_weight: 1.0
+  bm25_weight: 1.0
+
+reranking:
+  enabled: true
+  model_name: "cross-encoder/ms-marco-MiniLM-L-6-v2"
+  rerank_query_mode: "clean_prompt"
+  top_n_context: 5
+  max_chunks_per_doc: 3
+  max_context_words: 1500
+  min_rerank_score: -0.5
+  use_parent_text: true
+
+generation:
+  provider: "gemini"
+  model_name: "gemini-3-flash-preview"
+  temperature: 0.0
+  max_tokens: 1536
+  timeout_seconds: 45.0
+  max_retries: 6
+  requests_per_minute: 14.0
+  thinking_budget: 512
+  fallback_models:
+    - "gemini-3.8-flash"
+    - "gemini-3.5-flash-lite"
+    - "gemini-3.1-flash-lite-preview"
+    - "gemini-3.1-flash-lite"
+  base_url: null
+
+workflow:
+  mode: "agentic"
+  evidence_score_threshold: 2.0
+  max_rewrites: 1
+  max_repairs: 1
+  abstain_on_low_evidence: false
+
+evaluation:
+  seed: 42
+  n_splits: 5

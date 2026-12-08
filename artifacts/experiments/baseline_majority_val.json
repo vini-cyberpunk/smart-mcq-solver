@@ -1,0 +1,43 @@
+{
+  "experiment_id": "baseline_majority_val",
+  "timestamp": "2026-12-01T16:42:12.612018+00:00",
+  "dataset_version": "canonical_v1",
+  "split_name": "val",
+  "num_questions": 39,
+  "embedding_model": "none",
+  "chunking_strategy": "none",
+  "retrieval_method": "none",
+  "reranker_model": "none",
+  "generation_model": "majority_prior",
+  "workflow_mode": "baseline",
+  "metrics": {
+    "num_questions": 39.0,
+    "map3": 0.4316,
+    "map3_valid_non_abstained": 0.4316,
+    "top1_accuracy": 0.2564,
+    "top3_accuracy": 0.6667,
+    "mrr": 0.4316,
+    "invalid_output_rate": 0.0,
+    "abstention_rate": 0.0,
+    "mean_citation_validity": 0.0,
+    "query_rewrite_rate": 0.0,
+    "mean_latency_ms": 0.0,
+    "p50_latency_ms": 0.0,
+    "p95_latency_ms": 0.0,
+    "total_prompt_tokens": 0.0,
+    "total_completion_tokens": 0.0,
+    "total_tokens": 0.0,
+    "total_cost_usd": 0.0
+  },
+  "execution_time_s": 0.01,
+  "hardware_info": {
+    "os": "Linux-7.0.0-44-generic-x86_64-with-glibc2.43",
+    "machine": "x86_64",
+    "processor": "unknown",
+    "cpu_count": 4,
+    "python_version": "3.12.14",
+    "cuda_available": false
+  },
+  "config_snapshot": {},
+  "notes": ""
+}

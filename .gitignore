@@ -2,21 +2,32 @@
 __pycache__/
 *.py[cod]
 *.pyo
-.env
-venv/
 .venv/
+venv/
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 
-# Data
+# Environment
+.env
+
+# Large binary artifacts & built indices (keep tracked configs, processed splits, qrels, and markdown/json reports)
 data/knowledge_base/
-data/processed/
+artifacts/cache/
+artifacts/predictions/
+artifacts/models/
 *.npy
+*.faiss
 *.pkl
-
-# Models
 *.pt
 *.bin
+submission*.csv
 
-# Misc
+# OS / Misc
 .DS_Store
-submission.csv
 *.log

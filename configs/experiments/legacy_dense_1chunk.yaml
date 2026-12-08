@@ -1,0 +1,31 @@
+# Baseline parity config mirroring original 3-sentence dense single-chunk retrieval
+data:
+  index_name: "wiki_legacy_3sent_bge"
+
+chunking:
+  strategy: "legacy_sentence"
+  sentences_per_chunk: 3
+
+embedding:
+  backend: "sentence_transformer"
+  model_name: "BAAI/bge-small-en-v1.5"
+  query_prefix: ""
+  passage_prefix: ""
+
+retrieval:
+  mode: "dense"
+  query_mode: "prompt_only"
+  fusion_top_k: 5
+
+reranking:
+  enabled: true
+  model_name: "cross-encoder/ms-marco-MiniLM-L-6-v2"
+  top_n_context: 1
+  max_chunks_per_doc: 1
+
+generation:
+  provider: "cross_encoder_scorer"
+  model_name: "cross-encoder/ms-marco-MiniLM-L-6-v2"
+
+workflow:
+  mode: "single_pass"

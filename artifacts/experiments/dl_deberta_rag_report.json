@@ -1,0 +1,77 @@
+{
+  "training": {
+    "checkpoint": "artifacts/models/deberta_v3_rag/best_model.pt",
+    "trainable_params": 15393158,
+    "total_params": 142128518,
+    "unique_train_questions": 402,
+    "best_val_map3": 0.7735,
+    "elapsed_s": 5622.4,
+    "history": [
+      {
+        "epoch": 0,
+        "val": {
+          "num_questions": 39.0,
+          "unique_prompts": 39.0,
+          "map3": 0.5855,
+          "top1_accuracy": 0.4359
+        }
+      },
+      {
+        "epoch": 1,
+        "train_loss": 0.9655,
+        "val": {
+          "num_questions": 39.0,
+          "unique_prompts": 39.0,
+          "map3": 0.7179,
+          "top1_accuracy": 0.5641
+        }
+      },
+      {
+        "epoch": 2,
+        "train_loss": 0.7198,
+        "val": {
+          "num_questions": 39.0,
+          "unique_prompts": 39.0,
+          "map3": 0.7735,
+          "top1_accuracy": 0.5897
+        }
+      },
+      {
+        "epoch": 3,
+        "train_loss": 0.6278,
+        "val": {
+          "num_questions": 39.0,
+          "unique_prompts": 39.0,
+          "map3": 0.7051,
+          "top1_accuracy": 0.5897
+        }
+      }
+    ]
+  },
+  "val_canonical": {
+    "num_questions": 39.0,
+    "unique_prompts": 39.0,
+    "map3": 0.7222,
+    "top1_accuracy": 0.6154
+  },
+  "val_grouped": {
+    "num_questions": 396.0,
+    "unique_prompts": 130.0,
+    "map3": 0.7033,
+    "top1_accuracy": 0.5783
+  },
+  "test_dev_canonical": {
+    "num_questions": 40.0,
+    "unique_prompts": 40.0,
+    "map3": 0.7667,
+    "top1_accuracy": 0.625
+  },
+  "test_dev_grouped": {
+    "num_questions": 398.0,
+    "unique_prompts": 88.0,
+    "map3": 0.7672,
+    "top1_accuracy": 0.6231
+  },
+  "v10_vs_v5_top1_diffs": 105,
+  "v11_vs_v5_top1_diffs": 1
+}

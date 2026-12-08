@@ -1,0 +1,25 @@
+{
+  "index_name": "wikipedia_hybrid_v1",
+  "num_chunks": 15630,
+  "num_queries": 20,
+  "dense_top20": {
+    "mean_ms": 25.18,
+    "p50_ms": 24.83,
+    "p95_ms": 34.37
+  },
+  "bm25_top20": {
+    "mean_ms": 141.4,
+    "p50_ms": 143.07,
+    "p95_ms": 201.0
+  },
+  "hybrid_rrf_top15": {
+    "mean_ms": 164.54,
+    "p50_ms": 173.22,
+    "p95_ms": 233.23
+  },
+  "cross_encoder_rerank15": {
+    "mean_ms": 865.37,
+    "p50_ms": 792.73,
+    "p95_ms": 1314.42
+  }
+}
