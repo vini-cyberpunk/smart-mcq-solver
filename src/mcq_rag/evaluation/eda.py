@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -12,7 +12,10 @@ import numpy as np
 import pandas as pd
 from scipy.stats import chisquare
 
-from mcq_rag.ingestion.dataset import assign_canonical_clusters
+from mcq_rag.ingestion.dataset import (
+    assign_canonical_clusters,
+    select_canonical_representatives,
+)
 from mcq_rag.schemas import OPTION_LETTERS, MCQQuestion
 from mcq_rag.utils.text import (
     PROMPT_PREFIX_PATTERNS,
@@ -335,4 +338,248 @@ def analyze_near_duplicate_options(
         "test_top1_max_jaccard": np.array(test_top1_jacs, dtype=np.float64),
         "test_top2_max_jaccard": np.array(test_top2_jacs, dtype=np.float64),
         "test_top1_pct_le_5_words": round(100.0 * float(np.mean(te1_diff_arr <= 5)), 2),
+    }
+
+
+def audit_unicode_and_unk_artifacts(
+    train_df: pd.DataFrame,
+    test_df: pd.DataFrame,
+    *,
+    tokenizer: Any | None = None,
+) -> dict[str, Any]:
+    """Audit whitespace, HTML/option-prefix artifacts, non-ASCII chars, and DeBERTa [UNK] triggers."""
+    text_cols = ["prompt", *OPTION_LETTERS]
+
+    def _scan_split(df: pd.DataFrame) -> dict[str, Any]:
+        ws_issues = 0
+        control_ws = 0
+        html_hits = 0
+        opt_prefix_hits = 0
+        non_breaking_hyphens = 0
+        non_ascii_counts: Counter[str] = Counter()
+        unk_field_count = 0
+        unk_samples: list[dict[str, Any]] = []
+        unk_id = getattr(tokenizer, "unk_token_id", None) if tokenizer is not None else None
+
+        for _, row in df.iterrows():
+            for col in text_cols:
+                val = str(row[col])
+                if val != " ".join(val.strip().split()):
+                    ws_issues += 1
+                if "\n" in val or "\r" in val or "\t" in val:
+                    control_ws += 1
+                if re.search(r"<[a-zA-Z/][^>]*>|&[a-z]+;", val):
+                    html_hits += 1
+                if col in OPTION_LETTERS and re.match(
+                    r"^\s*(?:[A-Ea-e][.)]|\([A-Ea-e]\)|\d+[.)])\s+", val
+                ):
+                    opt_prefix_hits += 1
+                non_breaking_hyphens += val.count("\u2011")
+                for ch in val:
+                    if ord(ch) >= 128:
+                        non_ascii_counts[ch] += 1
+                if tokenizer is not None and unk_id is not None:
+                    ids = tokenizer.encode(val, add_special_tokens=False)
+                    if unk_id in ids:
+                        unk_field_count += 1
+                        if len(unk_samples) < 5:
+                            unk_samples.append({"id": str(row.get("id", "")), "col": col, "text": val})
+
+        return {
+            "whitespace_issues": ws_issues,
+            "newline_or_tab_fields": control_ws,
+            "html_artifact_fields": html_hits,
+            "option_prefix_fields": opt_prefix_hits,
+            "u2011_non_breaking_hyphen_count": non_breaking_hyphens,
+            "distinct_non_ascii_chars": len(non_ascii_counts),
+            "top_non_ascii": {f"U+{ord(k):04X}": v for k, v in non_ascii_counts.most_common(10)},
+            "tokenizer_unk_field_count": unk_field_count,
+            "tokenizer_unk_samples": unk_samples,
+        }
+
+    return {
+        "train": _scan_split(train_df),
+        "test": _scan_split(test_df),
+    }
+
+
+def audit_duplicates_and_cluster_imbalance(
+    train_df: pd.DataFrame,
+    test_df: pd.DataFrame,
+    *,
+    jaccard_threshold: float = 0.70,
+) -> dict[str, Any]:
+    """Audit raw vs clean duplicates, cluster-vs-row label skew, and test cluster coverage."""
+    train_qs = [
+        MCQQuestion.from_record(row.to_dict(), idx=i)
+        for i, (_, row) in enumerate(train_df.iterrows())
+    ]
+    test_qs = [
+        MCQQuestion.from_record(row.to_dict(), idx=i)
+        for i, (_, row) in enumerate(test_df.iterrows())
+    ]
+
+    clustered_tr, cluster_summary = assign_canonical_clusters(
+        train_qs, jaccard_threshold=jaccard_threshold
+    )
+    reps = select_canonical_representatives(clustered_tr)
+
+    by_cid: dict[str, list[MCQQuestion]] = defaultdict(list)
+    for q in clustered_tr:
+        assert q.canonical_id is not None
+        by_cid[q.canonical_id].append(q)
+
+    def _clean_key(q: MCQQuestion) -> tuple[str, ...]:
+        return (
+            strip_prompt_wrappers(q.prompt, lowercase=True),
+            *(q.options[o].strip().lower() for o in OPTION_LETTERS),
+        )
+
+    train_unique_clean_realizations = len({_clean_key(q) for q in train_qs})
+    test_unique_clean_realizations = len({_clean_key(q) for q in test_qs})
+
+    row_counts = Counter(q.answer for q in clustered_tr if q.answer is not None)
+    cluster_counts = Counter(q.answer for q in reps if q.answer is not None)
+    row_ordered = [int(row_counts.get(o, 0)) for o in OPTION_LETTERS]
+    cluster_ordered = [int(cluster_counts.get(o, 0)) for o in OPTION_LETTERS]
+
+    row_chi2, row_p = chisquare(row_ordered)
+    cluster_chi2, cluster_p = chisquare(cluster_ordered)
+
+    mean_size_by_answer: dict[str, float] = {}
+    for opt in OPTION_LETTERS:
+        sizes = [len(by_cid[q.canonical_id]) for q in reps if q.answer == opt and q.canonical_id]
+        mean_size_by_answer[opt] = round(float(np.mean(sizes)), 2) if sizes else 0.0
+
+    # Test coverage over train canonical clusters
+    rep_sigs = [(q.canonical_id or "", canonical_signature_tokens(q)) for q in reps]
+    test_cluster_hits: Counter[str] = Counter()
+    test_min_best_j = 1.0
+    for tq in test_qs:
+        tsig = canonical_signature_tokens(tq)
+        best_cid = ""
+        best_j = -1.0
+        for cid, rsig in rep_sigs:
+            u = len(tsig | rsig)
+            jac = len(tsig & rsig) / u if u > 0 else 0.0
+            if jac > best_j:
+                best_j = jac
+                best_cid = cid
+        test_cluster_hits[best_cid] += 1
+        test_min_best_j = min(test_min_best_j, best_j)
+
+    within_multi_prompt = sum(
+        1
+        for qs in by_cid.values()
+        if len({strip_prompt_wrappers(q.prompt, lowercase=True) for q in qs}) > 1
+    )
+    within_multi_opts = sum(
+        1
+        for qs in by_cid.values()
+        if len({tuple(q.options[o].strip() for o in OPTION_LETTERS) for q in qs}) > 1
+    )
+
+    return {
+        "train_exact_row_duplicates": int(train_df.duplicated(subset=["prompt", *OPTION_LETTERS]).sum()),
+        "test_exact_row_duplicates": int(test_df.duplicated(subset=["prompt", *OPTION_LETTERS]).sum()),
+        "train_unique_clean_realizations": train_unique_clean_realizations,
+        "test_unique_clean_realizations": test_unique_clean_realizations,
+        "cluster_summary": cluster_summary,
+        "within_cluster_multi_prompt_count": within_multi_prompt,
+        "within_cluster_multi_option_count": within_multi_opts,
+        "row_label_counts": dict(zip(OPTION_LETTERS, row_ordered, strict=True)),
+        "row_label_chi2": float(row_chi2),
+        "row_label_pvalue": float(row_p),
+        "cluster_label_counts": dict(zip(OPTION_LETTERS, cluster_ordered, strict=True)),
+        "cluster_label_chi2": float(cluster_chi2),
+        "cluster_label_pvalue": float(cluster_p),
+        "mean_cluster_size_by_answer": mean_size_by_answer,
+        "test_covered_train_clusters": len(test_cluster_hits),
+        "test_min_best_jaccard_to_canonical": round(float(test_min_best_j), 4),
+        "test_rows_per_cluster_dist": dict(sorted(Counter(test_cluster_hits.values()).items())),
+    }
+
+
+def audit_surface_and_synonym_shifts(
+    train_df: pd.DataFrame,
+    test_df: pd.DataFrame,
+) -> dict[str, Any]:
+    """Quantify wrapper-rate shift, trailing period inconsistencies, and within-cluster word swaps."""
+    prefix_rxs = [re.compile(p, flags=re.IGNORECASE) for p in PROMPT_PREFIX_PATTERNS]
+    suffix_rxs = [re.compile(p, flags=re.IGNORECASE) for p in PROMPT_SUFFIX_PATTERNS]
+
+    def _wrapper_breakdown(df: pd.DataFrame) -> dict[str, float]:
+        n = max(1, len(df))
+        has_p = 0
+        has_s = 0
+        both = 0
+        unwrapped = 0
+        for raw_p in df["prompt"]:
+            txt = str(raw_p).strip()
+            p_hit = any(rx.search(txt) for rx in prefix_rxs)
+            s_hit = any(rx.search(txt) for rx in suffix_rxs)
+            if p_hit:
+                has_p += 1
+            if s_hit:
+                has_s += 1
+            if p_hit and s_hit:
+                both += 1
+            if not p_hit and not s_hit:
+                unwrapped += 1
+        return {
+            "total": float(len(df)),
+            "has_prefix": float(has_p),
+            "has_suffix": float(has_s),
+            "both_prefix_and_suffix": float(both),
+            "unwrapped": float(unwrapped),
+            "wrapped_pct": round(100.0 * (len(df) - unwrapped) / n, 2),
+        }
+
+    train_qs = [
+        MCQQuestion.from_record(row.to_dict(), idx=i)
+        for i, (_, row) in enumerate(train_df.iterrows())
+    ]
+    clustered_tr, _ = assign_canonical_clusters(train_qs)
+    by_cid: dict[str, list[MCQQuestion]] = defaultdict(list)
+    for q in clustered_tr:
+        assert q.canonical_id is not None
+        by_cid[q.canonical_id].append(q)
+
+    swap_pairs: Counter[tuple[str, str]] = Counter()
+    for qs in by_cid.values():
+        base = qs[0]
+        base_fields = [
+            strip_prompt_wrappers(base.prompt, lowercase=False),
+            *(base.options[o] for o in OPTION_LETTERS),
+        ]
+        for q in qs[1:]:
+            cur_fields = [
+                strip_prompt_wrappers(q.prompt, lowercase=False),
+                *(q.options[o] for o in OPTION_LETTERS),
+            ]
+            for a, b in zip(base_fields, cur_fields, strict=True):
+                if a == b:
+                    continue
+                wa, wb = a.split(), b.split()
+                if len(wa) == len(wb):
+                    for tok_a, tok_b in zip(wa, wb, strict=True):
+                        if tok_a != tok_b:
+                            pair = (tok_a.strip(".,?:;").lower(), tok_b.strip(".,?:;").lower())
+                            swap_pairs[pair] += 1
+
+    def _mixed_period_count(df: pd.DataFrame) -> int:
+        return sum(
+            1
+            for _, row in df.iterrows()
+            if 0 < sum(str(row[o]).strip().endswith(".") for o in OPTION_LETTERS) < 5
+        )
+
+    return {
+        "train_wrapper_breakdown": _wrapper_breakdown(train_df),
+        "test_wrapper_breakdown": _wrapper_breakdown(test_df),
+        "train_mixed_trailing_period_questions": _mixed_period_count(train_df),
+        "test_mixed_trailing_period_questions": _mixed_period_count(test_df),
+        "top_within_cluster_word_swaps": [
+            {"from": a, "to": b, "count": cnt} for (a, b), cnt in swap_pairs.most_common(15)
+        ],
     }
