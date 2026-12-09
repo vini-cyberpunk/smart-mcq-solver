@@ -48,6 +48,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=Path("artifacts/cache/rag_contexts_v3.jsonl"),
     )
     parser.add_argument("--epochs", type=_positive_int, default=3)
+    parser.add_argument("--max-length", type=_positive_int, default=384)
     parser.add_argument(
         "--seed",
         type=_nonnegative_int,
@@ -107,6 +108,7 @@ def main() -> None:
             epochs=args.epochs,
             keep_last_n_layers=2,
             grad_accum_steps=8,
+            max_length=args.max_length,
             seed=seed,
         )
 

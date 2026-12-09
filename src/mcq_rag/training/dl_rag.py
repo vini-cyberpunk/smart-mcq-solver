@@ -286,7 +286,7 @@ class DeBERTaRAGScorer:
         tokenizer: Any,
         *,
         top_k_chunks: int = 2,
-        max_length: int = 256,
+        max_length: int = 384,
         max_window_words: int = 115,
     ) -> None:
         self.model = model
@@ -315,7 +315,7 @@ class DeBERTaRAGScorer:
         enc = self.tokenizer(
             pairs,
             padding=True,
-            truncation=True,
+            truncation="only_first",
             max_length=self.max_length,
             return_tensors="pt",
         )
@@ -399,7 +399,7 @@ def train_deberta_rag(
     backbone_lr: float = 2e-5,
     head_lr: float = 3e-4,
     top_k_chunks: int = 2,
-    max_length: int = 256,
+    max_length: int = 384,
     seed: int = 42,
 ) -> dict[str, Any]:
     """Fine-tune DeBERTaRAGMultipleChoiceNet with listwise cross-entropy and val early-stopping."""
@@ -471,7 +471,7 @@ def train_deberta_rag(
             enc = tokenizer(
                 pairs,
                 padding=True,
-                truncation=True,
+                truncation="only_first",
                 max_length=max_length,
                 return_tensors="pt",
             )
