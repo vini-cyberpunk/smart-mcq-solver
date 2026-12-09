@@ -33,19 +33,27 @@ from mcq_rag.utils.text import tokenize_lexical
 logger = get_logger(__name__)
 
 
-def salient_evidence_window(text: str, query_tokens: set[str], max_words: int = 115) -> str:
+def salient_evidence_window(
+    text: str,
+    query_tokens: set[str],
+    max_words: int = 115,
+    boost_tokens: set[str] | None = None,
+    boost_weight: float = 3.0,
+) -> str:
     """Extract the highest query-overlap window inside a long parent passage."""
     words = text.split()
     if len(words) <= max_words:
         return text
     best_idx = 0
-    best_hits = -1
+    best_score = -1.0
     step = max(10, max_words // 6)
     for start in range(0, max(1, len(words) - max_words + 1), step):
         win_tokens = set(tokenize_lexical(" ".join(words[start : start + max_words])))
-        hits = len(win_tokens & query_tokens)
-        if hits > best_hits:
-            best_hits = hits
+        score = float(len(win_tokens & query_tokens))
+        if boost_tokens:
+            score += (boost_weight - 1.0) * float(len(win_tokens & boost_tokens))
+        if score > best_score:
+            best_score = score
             best_idx = start
     return " ".join(words[best_idx : best_idx + max_words])
 
@@ -180,11 +188,11 @@ def select_option_evidence_pairs(
     *,
     top_k_chunks: int = 2,
     max_window_words: int = 115,
-    use_contrastive_focus: bool = True,
+    use_contrastive_focus: bool = False,
 ) -> list[tuple[str, str]]:
     """Build (premise, hypothesis) pairs for A..E, choosing C1 + best option-matching passages."""
     prompt_txt = (question.clean_prompt or question.prompt).strip()
-    distinctions = extract_option_distinctions(question.options) if use_contrastive_focus else {}
+    distinctions = extract_option_distinctions(question.options)
 
     def _build_hyp(opt: str, raw_opt_text: str) -> tuple[str, str]:
         opt_text = raw_opt_text.strip()
@@ -204,6 +212,7 @@ def select_option_evidence_pairs(
     for opt in OPTION_LETTERS:
         hyp, window_query = _build_hyp(opt, question.options[opt])
         qtoks = set(tokenize_lexical(window_query))
+        boost_tokens = set(tokenize_lexical(distinctions.get(opt, "")))
         scored_chunks: list[tuple[float, int, dict[str, Any]]] = []
         for idx, ch in enumerate(chunks):
             txt = str(ch.get("text") or "")
@@ -218,20 +227,27 @@ def select_option_evidence_pairs(
         while len(chosen) < top_k_chunks:
             chosen.append(chosen[0])
         for ch in chosen:
-            win = salient_evidence_window(str(ch.get("text") or ""), qtoks, max_words=max_window_words)
+            win = salient_evidence_window(
+                str(ch.get("text") or ""),
+                qtoks,
+                max_words=max_window_words,
+                boost_tokens=boost_tokens,
+            )
             premise = f"{ch.get('title', '')}: {win}".strip(": ")
             pairs.append((premise, hyp))
     return pairs
 
 
-def _resolve_nli_indices(backbone: nn.Module) -> tuple[int, int]:
-    """Identify (contradiction_idx, entailment_idx) from backbone config.label2id."""
+def _resolve_nli_indices(backbone: nn.Module) -> tuple[int, int, int]:
+    """Identify (contradiction_idx, entailment_idx, neutral_idx) from backbone config.label2id."""
     cfg = getattr(backbone, "config", None)
     label2id = getattr(cfg, "label2id", None) or {}
     lowered = {str(k).lower(): int(v) for k, v in label2id.items()}
     contra = next((v for k, v in lowered.items() if "contradict" in k), 0)
     entail = next((v for k, v in lowered.items() if "entail" in k), 1)
-    return contra, entail
+    remaining = next((i for i in (0, 1, 2) if i not in {contra, entail}), 2)
+    neutral = next((v for k, v in lowered.items() if "neutral" in k), remaining)
+    return contra, entail, neutral
 
 
 class DeBERTaRAGMultipleChoiceNet(nn.Module):
@@ -248,11 +264,11 @@ class DeBERTaRAGMultipleChoiceNet(nn.Module):
     ) -> None:
         super().__init__()
         self.backbone = backbone
-        self.contra_idx, self.entail_idx = _resolve_nli_indices(backbone)
+        self.contra_idx, self.entail_idx, self.neutral_idx = _resolve_nli_indices(backbone)
         in_dim = hidden_size or int(getattr(getattr(backbone, "config", None), "hidden_size", 768))
 
         self.proj = nn.Sequential(
-            nn.Linear(in_dim, interaction_dim),
+            nn.Linear(2 * in_dim + 3, interaction_dim),
             nn.GELU(),
             nn.LayerNorm(interaction_dim),
         )
@@ -265,8 +281,9 @@ class DeBERTaRAGMultipleChoiceNet(nn.Module):
             batch_first=True,
         )
         self.delta_head = nn.Linear(interaction_dim, 1)
-        # Residual start: step-0 matches zero-shot NLI entailment - contradiction logits cleanly
-        self.nli_scale = nn.Parameter(torch.tensor(1.0))
+        # Residual start: step-0 matches zero-shot dual-channel NLI log-prob scoring cleanly
+        self.entail_scale = nn.Parameter(torch.tensor(1.0))
+        self.contra_scale = nn.Parameter(torch.tensor(1.0))
         self.res_gate = nn.Parameter(torch.tensor(0.0))
 
     def freeze_backbone_except_last_n(self, keep_last_n: int = 2) -> tuple[int, int]:
@@ -307,20 +324,46 @@ class DeBERTaRAGMultipleChoiceNet(nn.Module):
         cls_emb = cls_flat.view(num_options, chunks_per_option, -1)
 
         if logits.shape[-1] >= 2:
-            chunk_nli = logits[..., self.entail_idx] - logits[..., self.contra_idx]  # [5, K]
+            log_probs = F.log_softmax(logits, dim=-1)  # [5, K, C]
+            entail_lp = log_probs[..., self.entail_idx]  # [5, K]
+            contra_lp = log_probs[..., self.contra_idx]  # [5, K]
+            max_entail = torch.logsumexp(entail_lp, dim=-1)  # [5]
+            max_contra = torch.logsumexp(contra_lp, dim=-1)  # [5]
+            mean_neutral = (
+                log_probs[..., self.neutral_idx].mean(dim=-1)
+                if logits.shape[-1] >= 3
+                else torch.zeros_like(max_entail)
+            )
+            base_nli = self.entail_scale * max_entail - self.contra_scale * max_contra
+            entail_cls = torch.sum(
+                torch.softmax(entail_lp.detach(), dim=-1).unsqueeze(-1) * cls_emb,
+                dim=1,
+            )
+            contra_cls = torch.sum(
+                torch.softmax(contra_lp.detach(), dim=-1).unsqueeze(-1) * cls_emb,
+                dim=1,
+            )
+            nli_stats = torch.stack([max_entail, max_contra, mean_neutral], dim=-1)  # [5, 3]
+            opt_feat = torch.cat([entail_cls, contra_cls, nli_stats], dim=-1)  # [5, 2*H + 3]
         else:
-            chunk_nli = logits.squeeze(-1)
+            scores = logits.squeeze(-1)
+            base_nli = torch.logsumexp(scores, dim=-1)
+            w = torch.softmax(scores.detach(), dim=-1).unsqueeze(-1)
+            pooled = torch.sum(w * cls_emb, dim=1)
+            opt_feat = torch.cat(
+                [
+                    pooled,
+                    pooled,
+                    torch.zeros(num_options, 3, device=pooled.device, dtype=pooled.dtype),
+                ],
+                dim=-1,
+            )
 
-        # Smooth max over evidence chunks + NLI-weighted CLS pooling per option
-        nli_pooled = torch.logsumexp(chunk_nli, dim=-1)  # [5]
-        chunk_weights = torch.softmax(chunk_nli.detach(), dim=-1).unsqueeze(-1)  # [5, K, 1]
-        opt_cls = torch.sum(chunk_weights * cls_emb, dim=1)  # [5, H]
-
-        inter_in = self.proj(opt_cls).unsqueeze(0)  # [1, 5, D]
+        inter_in = self.proj(opt_feat).unsqueeze(0)  # [1, 5, D]
         inter_out = self.option_attention(inter_in).squeeze(0)  # [5, D]
         delta = self.delta_head(inter_out).squeeze(-1)  # [5]
 
-        combined: torch.Tensor = self.nli_scale * nli_pooled + self.res_gate * delta
+        combined: torch.Tensor = base_nli + self.res_gate * delta
         return combined
 
 
@@ -335,7 +378,7 @@ class DeBERTaRAGScorer:
         top_k_chunks: int = 2,
         max_length: int = 384,
         max_window_words: int = 220,
-        use_contrastive_focus: bool = True,
+        use_contrastive_focus: bool = False,
     ) -> None:
         self.model = model
         self.model.eval()
@@ -451,9 +494,10 @@ def train_deberta_rag(
     top_k_chunks: int = 2,
     max_length: int = 384,
     max_window_words: int = 220,
-    use_contrastive_focus: bool = True,
-    margin_loss_weight: float = 0.2,
+    use_contrastive_focus: bool = False,
+    margin_loss_weight: float = 0.0,
     margin: float = 0.5,
+    label_smoothing: float = 0.05,
     seed: int = 42,
 ) -> dict[str, Any]:
     """Fine-tune DeBERTaRAGMultipleChoiceNet with listwise cross-entropy and val early-stopping."""
@@ -555,7 +599,11 @@ def train_deberta_rag(
             )
             target_idx = OPTION_LETTERS.index(q.answer)
             target_tensor = torch.tensor([target_idx], dtype=torch.long, device=device)
-            ce_loss = F.cross_entropy(logits.unsqueeze(0), target_tensor)
+            ce_loss = F.cross_entropy(
+                logits.unsqueeze(0),
+                target_tensor,
+                label_smoothing=label_smoothing,
+            )
             if margin_loss_weight > 0:
                 mask_not_target = torch.ones(logits.shape[0], dtype=torch.bool, device=device)
                 mask_not_target[target_idx] = False
@@ -604,6 +652,7 @@ def train_deberta_rag(
             "max_length": max_length,
             "max_window_words": max_window_words,
             "use_contrastive_focus": use_contrastive_focus,
+            "label_smoothing": label_smoothing,
             "state_dict": best_state,
             "best_val_map3": best_val_map3,
             "history": history,
