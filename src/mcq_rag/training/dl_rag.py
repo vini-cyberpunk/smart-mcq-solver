@@ -14,7 +14,11 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers import AutoModelForSequenceClassification, AutoTokenizer
+from transformers import (
+    AutoModelForSequenceClassification,
+    AutoTokenizer,
+    get_cosine_schedule_with_warmup,
+)
 
 from mcq_rag.config.settings import AppConfig
 from mcq_rag.evaluation.metrics import score_single_map3
@@ -287,7 +291,7 @@ class DeBERTaRAGScorer:
         *,
         top_k_chunks: int = 2,
         max_length: int = 384,
-        max_window_words: int = 115,
+        max_window_words: int = 220,
     ) -> None:
         self.model = model
         self.model.eval()
@@ -400,6 +404,7 @@ def train_deberta_rag(
     head_lr: float = 3e-4,
     top_k_chunks: int = 2,
     max_length: int = 384,
+    max_window_words: int = 220,
     seed: int = 42,
 ) -> dict[str, Any]:
     """Fine-tune DeBERTaRAGMultipleChoiceNet with listwise cross-entropy and val early-stopping."""
@@ -431,7 +436,13 @@ def train_deberta_rag(
 
     # Evaluate zero-shot baseline before any gradient updates
     output_dir.mkdir(parents=True, exist_ok=True)
-    scorer = DeBERTaRAGScorer(model, tokenizer, top_k_chunks=top_k_chunks, max_length=max_length)
+    scorer = DeBERTaRAGScorer(
+        model,
+        tokenizer,
+        top_k_chunks=top_k_chunks,
+        max_length=max_length,
+        max_window_words=max_window_words,
+    )
     zero_shot_val, _, _ = evaluate_cached_split(scorer, val_canonical, context_cache)
     logger.info("Zero-shot val baseline before DL+RAG training: %s", zero_shot_val)
 
@@ -452,7 +463,12 @@ def train_deberta_rag(
         weight_decay=0.01,
     )
     total_updates = max(1, math.ceil(len(uniq_train) / grad_accum_steps) * epochs)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_updates, eta_min=1e-6)
+    warmup_steps = int(round(0.1 * total_updates))
+    scheduler = get_cosine_schedule_with_warmup(
+        optimizer,
+        num_warmup_steps=warmup_steps,
+        num_training_steps=total_updates,
+    )
 
     history: list[dict[str, Any]] = [{"epoch": 0, "val": zero_shot_val}]
     t_start = time.perf_counter()
@@ -467,7 +483,12 @@ def train_deberta_rag(
             q = uniq_train[q_idx]
             assert q.answer is not None
             chunks = context_cache.get(q) or []
-            pairs = select_option_evidence_pairs(q, chunks, top_k_chunks=top_k_chunks)
+            pairs = select_option_evidence_pairs(
+                q,
+                chunks,
+                top_k_chunks=top_k_chunks,
+                max_window_words=max_window_words,
+            )
             enc = tokenizer(
                 pairs,
                 padding=True,
@@ -521,6 +542,7 @@ def train_deberta_rag(
             "backbone_name": backbone_name,
             "top_k_chunks": top_k_chunks,
             "max_length": max_length,
+            "max_window_words": max_window_words,
             "state_dict": best_state,
             "best_val_map3": best_val_map3,
             "history": history,

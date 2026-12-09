@@ -47,8 +47,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=Path("artifacts/cache/rag_contexts_v3.jsonl"),
     )
+    parser.add_argument("--backbone", type=str, default="cross-encoder/nli-deberta-v3-small")
     parser.add_argument("--epochs", type=_positive_int, default=3)
+    parser.add_argument("--keep-last-n-layers", type=_nonnegative_int, default=2)
+    parser.add_argument("--top-k-chunks", type=_positive_int, default=2)
     parser.add_argument("--max-length", type=_positive_int, default=384)
+    parser.add_argument("--max-window-words", type=_positive_int, default=220)
     parser.add_argument(
         "--seed",
         type=_nonnegative_int,
@@ -105,10 +109,13 @@ def main() -> None:
             val_canonical=val_canonical,
             context_cache=ctx_cache,
             output_dir=args.model_dir,
+            backbone_name=args.backbone,
             epochs=args.epochs,
-            keep_last_n_layers=2,
+            keep_last_n_layers=args.keep_last_n_layers,
             grad_accum_steps=8,
+            top_k_chunks=args.top_k_chunks,
             max_length=args.max_length,
+            max_window_words=args.max_window_words,
             seed=seed,
         )
 
@@ -128,6 +135,7 @@ def main() -> None:
         tok,
         top_k_chunks=ckpt["top_k_chunks"],
         max_length=ckpt["max_length"],
+        max_window_words=ckpt.get("max_window_words", args.max_window_words),
     )
 
     eval_report = {

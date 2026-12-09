@@ -147,15 +147,24 @@ def test_deberta_rag_net_forward_and_backward() -> None:
 
 
 def test_default_max_length_is_384() -> None:
-    assert inspect.signature(DeBERTaRAGScorer.__init__).parameters["max_length"].default == 384
-    assert inspect.signature(train_deberta_rag).parameters["max_length"].default == 384
+    scorer_params = inspect.signature(DeBERTaRAGScorer.__init__).parameters
+    train_params = inspect.signature(train_deberta_rag).parameters
+    assert scorer_params["max_length"].default == 384
+    assert scorer_params["max_window_words"].default == 220
+    assert train_params["max_length"].default == 384
+    assert train_params["max_window_words"].default == 220
 
     script_path = Path(__file__).resolve().parents[2] / "scripts" / "train_dl_rag.py"
     spec = importlib.util.spec_from_file_location("train_dl_rag_script", script_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    assert mod.build_parser().parse_args([]).max_length == 384
+    args = mod.build_parser().parse_args([])
+    assert args.backbone == "cross-encoder/nli-deberta-v3-small"
+    assert args.keep_last_n_layers == 2
+    assert args.top_k_chunks == 2
+    assert args.max_length == 384
+    assert args.max_window_words == 220
 
 
 def _build_long_evidence_question_and_chunks() -> tuple[MCQQuestion, list[dict[str, Any]], list[str]]:
@@ -209,8 +218,22 @@ def test_train_deberta_rag_truncates_only_first_evidence(tmp_path: Path, monkeyp
     )
     ctx_cache = RAGContextCache(cache_path)
 
+    scheduler_calls: list[dict[str, int]] = []
+    real_get_scheduler = dl_rag.get_cosine_schedule_with_warmup
+
+    def _spy_scheduler(optimizer: Any, *, num_warmup_steps: int, num_training_steps: int) -> Any:
+        scheduler_calls.append(
+            {"num_warmup_steps": num_warmup_steps, "num_training_steps": num_training_steps}
+        )
+        return real_get_scheduler(
+            optimizer,
+            num_warmup_steps=num_warmup_steps,
+            num_training_steps=num_training_steps,
+        )
+
     monkeypatch.setattr(dl_rag.AutoTokenizer, "from_pretrained", lambda _name: spy_tok)
     monkeypatch.setattr(dl_rag.AutoModelForSequenceClassification, "from_pretrained", lambda _name: backbone)
+    monkeypatch.setattr(dl_rag, "get_cosine_schedule_with_warmup", _spy_scheduler)
 
     out_dir = tmp_path / "model_out"
     summary = train_deberta_rag(
@@ -219,17 +242,22 @@ def test_train_deberta_rag_truncates_only_first_evidence(tmp_path: Path, monkeyp
         context_cache=ctx_cache,
         output_dir=out_dir,
         backbone_name="unused-local-stub",
-        epochs=1,
+        epochs=10,
         keep_last_n_layers=2,
         grad_accum_steps=1,
         top_k_chunks=2,
         max_length=24,
+        max_window_words=12,
         seed=7,
     )
 
-    assert len(spy_tok.calls) == 3  # zero-shot val, 1 train step, epoch-1 val
+    assert scheduler_calls == [{"num_warmup_steps": 1, "num_training_steps": 10}]
+    assert len(spy_tok.calls) == 21  # zero-shot val + 10*(train step + val)
     for call in spy_tok.calls:
         _assert_only_first_truncated(spy_tok, call, max_length=24)
+        for premise, _ in call["pairs"]:
+            assert len(premise.split()) <= 13  # title ("WikiA:") + <= 12 window words
 
     ckpt = torch.load(summary["checkpoint"], map_location="cpu", weights_only=False)
     assert ckpt["max_length"] == 24
+    assert ckpt["max_window_words"] == 12
