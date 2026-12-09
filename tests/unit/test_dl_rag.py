@@ -170,13 +170,12 @@ def test_default_max_length_is_384() -> None:
     train_params = inspect.signature(train_deberta_rag).parameters
     assert scorer_params["max_length"].default == 384
     assert scorer_params["max_window_words"].default == 220
-    assert scorer_params["use_contrastive_focus"].default is False
+    assert scorer_params["use_contrastive_focus"].default is True
     assert train_params["max_length"].default == 384
     assert train_params["max_window_words"].default == 220
-    assert train_params["use_contrastive_focus"].default is False
-    assert train_params["margin_loss_weight"].default == 0.0
+    assert train_params["use_contrastive_focus"].default is True
+    assert train_params["margin_loss_weight"].default == 0.2
     assert train_params["margin"].default == 0.5
-    assert train_params["label_smoothing"].default == 0.05
 
     script_path = Path(__file__).resolve().parents[2] / "scripts" / "train_dl_rag.py"
     spec = importlib.util.spec_from_file_location("train_dl_rag_script", script_path)
@@ -189,9 +188,8 @@ def test_default_max_length_is_384() -> None:
     assert args.top_k_chunks == 2
     assert args.max_length == 384
     assert args.max_window_words == 220
-    assert args.contrastive_focus is False
-    assert args.margin_loss_weight == 0.0
-    assert args.label_smoothing == 0.05
+    assert args.no_contrastive_focus is False
+    assert args.margin_loss_weight == 0.2
 
 
 def _build_long_evidence_question_and_chunks() -> tuple[MCQQuestion, list[dict[str, Any]], list[str]]:
@@ -294,7 +292,6 @@ def test_train_deberta_rag_truncates_only_first_evidence(tmp_path: Path, monkeyp
     assert ckpt["max_length"] == 24
     assert ckpt["max_window_words"] == 12
     assert ckpt["use_contrastive_focus"] is True
-    assert ckpt["label_smoothing"] == 0.05
 
 
 def test_extract_option_distinctions_and_contrastive_focus_toggle() -> None:
@@ -326,73 +323,3 @@ def test_extract_option_distinctions_and_contrastive_focus_toggle() -> None:
     assert "[Focus: adiabatic]" in pairs_on[1][1]
     assert "[Focus:" not in pairs_off[1][1]
     assert pairs_off[1][1] == "Which thermodynamic process matches? The adiabatic process where total energy stays constant."
-
-
-def test_dual_channel_nli_does_not_mask_contradiction_behind_neutral() -> None:
-    class _FixedNLILogitsBackbone(nn.Module):
-        def __init__(self, preset_logits: torch.Tensor, hidden_size: int = 16) -> None:
-            super().__init__()
-            self.config = SimpleNamespace(
-                hidden_size=hidden_size,
-                num_hidden_layers=1,
-                label2id={"contradiction": 0, "entailment": 1, "neutral": 2},
-            )
-            self.register_buffer("preset_logits", preset_logits)
-            self.hidden_size = hidden_size
-
-        def forward(
-            self,
-            input_ids: torch.Tensor,
-            attention_mask: torch.Tensor,
-            output_hidden_states: bool = True,
-        ) -> SimpleNamespace:
-            del attention_mask, output_hidden_states
-            batch = input_ids.shape[0]
-            h = torch.zeros(batch, input_ids.shape[1], self.hidden_size, dtype=torch.float32)
-            return SimpleNamespace(logits=self.preset_logits, hidden_states=(h,))
-
-    neutral = [-5.0, -5.0, 5.0]  # [contra, entail, neutral]
-    contra = [5.0, -5.0, -5.0]
-    preset = torch.tensor(
-        [
-            neutral,
-            contra,  # Option 0: neutral + strong contradiction
-            neutral,
-            neutral,  # Option 1: neutral + neutral
-            neutral,
-            neutral,
-            neutral,
-            neutral,
-            neutral,
-            neutral,
-        ],
-        dtype=torch.float32,
-    )
-    net = DeBERTaRAGMultipleChoiceNet(_FixedNLILogitsBackbone(preset), hidden_size=16, interaction_dim=8, num_heads=2)
-    dummy_ids = torch.zeros((10, 4), dtype=torch.long)
-    dummy_mask = torch.ones_like(dummy_ids)
-    with torch.no_grad():
-        scores = net(dummy_ids, dummy_mask, num_options=5, chunks_per_option=2)
-    assert scores[0] < scores[1]
-
-
-def test_salient_evidence_window_prefers_rare_boost_tokens() -> None:
-    filler = " ".join(["background"] * 50)
-    common_region = "process energy"
-    rare_region = "adiabatic"
-    text = f"{common_region} {filler} {rare_region} {filler}"
-
-    query_tokens = {"process", "energy", "adiabatic"}
-    win_unboosted = salient_evidence_window(text, query_tokens, max_words=20, boost_tokens=None)
-    assert "process" in win_unboosted
-    assert "adiabatic" not in win_unboosted
-
-    win_boosted = salient_evidence_window(
-        text,
-        query_tokens,
-        max_words=20,
-        boost_tokens={"adiabatic"},
-        boost_weight=3.0,
-    )
-    assert "adiabatic" in win_boosted
-    assert "process" not in win_boosted

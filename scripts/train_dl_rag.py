@@ -54,12 +54,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-length", type=_positive_int, default=384)
     parser.add_argument("--max-window-words", type=_positive_int, default=220)
     parser.add_argument(
-        "--contrastive-focus",
+        "--no-contrastive-focus",
         action="store_true",
-        help="Enable contrastive diff-highlighted focus in option hypotheses",
+        help="Disable contrastive diff-highlighted focus in option hypotheses",
     )
-    parser.add_argument("--margin-loss-weight", type=float, default=0.0)
-    parser.add_argument("--label-smoothing", type=float, default=0.05)
+    parser.add_argument("--margin-loss-weight", type=float, default=0.2)
     parser.add_argument(
         "--seed",
         type=_nonnegative_int,
@@ -123,9 +122,8 @@ def main() -> None:
             top_k_chunks=args.top_k_chunks,
             max_length=args.max_length,
             max_window_words=args.max_window_words,
-            use_contrastive_focus=args.contrastive_focus,
+            use_contrastive_focus=not args.no_contrastive_focus,
             margin_loss_weight=args.margin_loss_weight,
-            label_smoothing=args.label_smoothing,
             seed=seed,
         )
 
