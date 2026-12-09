@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import inspect
 import json
+import math
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -23,6 +24,7 @@ from mcq_rag.training.dl_rag import (
     DeBERTaRAGMultipleChoiceNet,
     DeBERTaRAGScorer,
     RAGContextCache,
+    extract_option_distinctions,
     question_signature,
     salient_evidence_window,
     select_option_evidence_pairs,
@@ -57,7 +59,16 @@ class _SpyPairTokenizer:
     """Wrap an offline HF fast tokenizer to record truncation kwargs and encoded inputs."""
 
     def __init__(self, words: list[str]) -> None:
-        vocab: dict[str, int] = {"[PAD]": 0, "[UNK]": 1, "[CLS]": 2, "[SEP]": 3, ":": 4}
+        vocab: dict[str, int] = {
+            "[PAD]": 0,
+            "[UNK]": 1,
+            "[CLS]": 2,
+            "[SEP]": 3,
+            "[": 4,
+            "Focus": 5,
+            ":": 6,
+            "]": 7,
+        }
         for word in words:
             if word not in vocab:
                 vocab[word] = len(vocab)
@@ -97,7 +108,8 @@ def _assert_only_first_truncated(spy_tok: _SpyPairTokenizer, call: dict[str, Any
     assert call["input_ids"].shape == (10, max_length)
     for pair_idx, (_, hyp) in enumerate(call["pairs"]):
         first_tokens, second_tokens = _split_pair_segments(spy_tok.inner, call["input_ids"][pair_idx])
-        assert second_tokens == hyp.split()
+        assert second_tokens == spy_tok.inner.tokenize(hyp)
+        assert "[UNK]" not in second_tokens
         assert len(first_tokens) < 40
 
 
@@ -129,8 +141,15 @@ def test_salient_window_and_option_evidence_pairs() -> None:
     assert "How does passive transport differ?" in pairs[0][1]
     assert "Uses ATP directly." in pairs[0][1]
 
-    empty_pairs = select_option_evidence_pairs(q, [], top_k_chunks=2, max_window_words=25)
-    assert empty_pairs[0] == ("", "How does passive transport differ? Uses ATP directly.")
+    empty_pairs_plain = select_option_evidence_pairs(
+        q, [], top_k_chunks=2, max_window_words=25, use_contrastive_focus=False
+    )
+    assert empty_pairs_plain[0] == ("", "How does passive transport differ? Uses ATP directly.")
+
+    empty_pairs_focus = select_option_evidence_pairs(
+        q, [], top_k_chunks=2, max_window_words=25, use_contrastive_focus=True
+    )
+    assert "[Focus:" in empty_pairs_focus[0][1]
 
 
 def test_deberta_rag_net_forward_and_backward() -> None:
@@ -151,8 +170,12 @@ def test_default_max_length_is_384() -> None:
     train_params = inspect.signature(train_deberta_rag).parameters
     assert scorer_params["max_length"].default == 384
     assert scorer_params["max_window_words"].default == 220
+    assert scorer_params["use_contrastive_focus"].default is True
     assert train_params["max_length"].default == 384
     assert train_params["max_window_words"].default == 220
+    assert train_params["use_contrastive_focus"].default is True
+    assert train_params["margin_loss_weight"].default == 0.2
+    assert train_params["margin"].default == 0.5
 
     script_path = Path(__file__).resolve().parents[2] / "scripts" / "train_dl_rag.py"
     spec = importlib.util.spec_from_file_location("train_dl_rag_script", script_path)
@@ -165,6 +188,8 @@ def test_default_max_length_is_384() -> None:
     assert args.top_k_chunks == 2
     assert args.max_length == 384
     assert args.max_window_words == 220
+    assert args.no_contrastive_focus is False
+    assert args.margin_loss_weight == 0.2
 
 
 def _build_long_evidence_question_and_chunks() -> tuple[MCQQuestion, list[dict[str, Any]], list[str]]:
@@ -248,16 +273,53 @@ def test_train_deberta_rag_truncates_only_first_evidence(tmp_path: Path, monkeyp
         top_k_chunks=2,
         max_length=24,
         max_window_words=12,
+        use_contrastive_focus=True,
+        margin_loss_weight=0.2,
+        margin=0.5,
         seed=7,
     )
 
     assert scheduler_calls == [{"num_warmup_steps": 1, "num_training_steps": 10}]
     assert len(spy_tok.calls) == 21  # zero-shot val + 10*(train step + val)
+    assert all(math.isfinite(entry["train_loss"]) for entry in summary["history"] if "train_loss" in entry)
     for call in spy_tok.calls:
         _assert_only_first_truncated(spy_tok, call, max_length=24)
-        for premise, _ in call["pairs"]:
+        for premise, hyp in call["pairs"]:
             assert len(premise.split()) <= 13  # title ("WikiA:") + <= 12 window words
+            assert "[Focus:" in hyp
 
     ckpt = torch.load(summary["checkpoint"], map_location="cpu", weights_only=False)
     assert ckpt["max_length"] == 24
     assert ckpt["max_window_words"] == 12
+    assert ckpt["use_contrastive_focus"] is True
+
+
+def test_extract_option_distinctions_and_contrastive_focus_toggle() -> None:
+    q = MCQQuestion(
+        question_id="near_dup",
+        prompt="Which thermodynamic process matches?",
+        options={
+            "A": "The physical process where total energy stays constant.",
+            "B": "The adiabatic process where total energy stays constant.",
+            "C": "The complex process where total energy stays constant.",
+            "D": "The reversible process where total energy stays constant.",
+            "E": "The standard process where total energy stays constant.",
+        },
+        answer="B",
+    )
+    distinctions = extract_option_distinctions(q.options)
+    assert distinctions["A"] == "physical"
+    assert "adiabatic" in distinctions["B"]
+    assert "complex" in distinctions["C"]
+    for opt in OPTION_LETTERS:
+        for shared in ("process", "where", "total", "energy", "stays", "constant"):
+            assert shared not in distinctions[opt].lower()
+    chunks = [
+        {"chunk_id": "c1", "title": "Thermo", "text": "An adiabatic process transfers no heat.", "rerank_score": 4.0}
+    ]
+    pairs_on = select_option_evidence_pairs(q, chunks, top_k_chunks=1, use_contrastive_focus=True)
+    pairs_off = select_option_evidence_pairs(q, chunks, top_k_chunks=1, use_contrastive_focus=False)
+
+    assert "[Focus: adiabatic]" in pairs_on[1][1]
+    assert "[Focus:" not in pairs_off[1][1]
+    assert pairs_off[1][1] == "Which thermodynamic process matches? The adiabatic process where total energy stays constant."

@@ -54,6 +54,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-length", type=_positive_int, default=384)
     parser.add_argument("--max-window-words", type=_positive_int, default=220)
     parser.add_argument(
+        "--no-contrastive-focus",
+        action="store_true",
+        help="Disable contrastive diff-highlighted focus in option hypotheses",
+    )
+    parser.add_argument("--margin-loss-weight", type=float, default=0.2)
+    parser.add_argument(
         "--seed",
         type=_nonnegative_int,
         default=None,
@@ -116,6 +122,8 @@ def main() -> None:
             top_k_chunks=args.top_k_chunks,
             max_length=args.max_length,
             max_window_words=args.max_window_words,
+            use_contrastive_focus=not args.no_contrastive_focus,
+            margin_loss_weight=args.margin_loss_weight,
             seed=seed,
         )
 
@@ -136,6 +144,7 @@ def main() -> None:
         top_k_chunks=ckpt["top_k_chunks"],
         max_length=ckpt["max_length"],
         max_window_words=ckpt.get("max_window_words", args.max_window_words),
+        use_contrastive_focus=ckpt.get("use_contrastive_focus", False),
     )
 
     eval_report = {

@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -145,22 +147,63 @@ class RAGContextCache:
         return added
 
 
+_OPTION_TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:[-'][A-Za-z0-9]+)*")
+
+
+def extract_option_distinctions(options: Mapping[Any, str], max_terms: int = 20) -> dict[str, str]:
+    """Return per-option distinguishing terms (doc_freq <= 2 across options), preserving surface form."""
+    option_tokens: dict[str, list[tuple[str, str]]] = {}
+    doc_freq: dict[str, int] = {}
+
+    for opt, text in options.items():
+        seen_norms: set[str] = set()
+        deduped: list[tuple[str, str]] = []
+        for surface in _OPTION_TOKEN_RE.findall(text):
+            norm = surface.lower()
+            if norm not in seen_norms:
+                seen_norms.add(norm)
+                deduped.append((norm, surface))
+                doc_freq[norm] = doc_freq.get(norm, 0) + 1
+        option_tokens[str(opt)] = deduped
+
+    return {
+        opt: " ".join(
+            [surface for norm, surface in tok_pairs if doc_freq.get(norm, 0) <= 2][:max_terms]
+        )
+        for opt, tok_pairs in option_tokens.items()
+    }
+
+
 def select_option_evidence_pairs(
     question: MCQQuestion,
     chunks: list[dict[str, Any]],
     *,
     top_k_chunks: int = 2,
     max_window_words: int = 115,
+    use_contrastive_focus: bool = True,
 ) -> list[tuple[str, str]]:
     """Build (premise, hypothesis) pairs for A..E, choosing C1 + best option-matching passages."""
     prompt_txt = (question.clean_prompt or question.prompt).strip()
+    distinctions = extract_option_distinctions(question.options) if use_contrastive_focus else {}
+
+    def _build_hyp(opt: str, raw_opt_text: str) -> tuple[str, str]:
+        opt_text = raw_opt_text.strip()
+        diff_terms = distinctions.get(opt, "")
+        if use_contrastive_focus and diff_terms:
+            return (
+                f"{prompt_txt} [Focus: {diff_terms}] {opt_text}",
+                f"{prompt_txt} {diff_terms} {opt_text}",
+            )
+        base = f"{prompt_txt} {opt_text}"
+        return base, base
+
     if not chunks:
-        return [("", f"{prompt_txt} {question.options[o]}") for o in OPTION_LETTERS]
+        return [("", _build_hyp(o, question.options[o])[0]) for o in OPTION_LETTERS]
 
     pairs: list[tuple[str, str]] = []
     for opt in OPTION_LETTERS:
-        hyp = f"{prompt_txt} {question.options[opt].strip()}"
-        qtoks = set(tokenize_lexical(hyp))
+        hyp, window_query = _build_hyp(opt, question.options[opt])
+        qtoks = set(tokenize_lexical(window_query))
         scored_chunks: list[tuple[float, int, dict[str, Any]]] = []
         for idx, ch in enumerate(chunks):
             txt = str(ch.get("text") or "")
@@ -292,6 +335,7 @@ class DeBERTaRAGScorer:
         top_k_chunks: int = 2,
         max_length: int = 384,
         max_window_words: int = 220,
+        use_contrastive_focus: bool = True,
     ) -> None:
         self.model = model
         self.model.eval()
@@ -299,6 +343,7 @@ class DeBERTaRAGScorer:
         self.top_k_chunks = top_k_chunks
         self.max_length = max_length
         self.max_window_words = max_window_words
+        self.use_contrastive_focus = use_contrastive_focus
 
     @torch.no_grad()
     def score_cached(
@@ -315,6 +360,7 @@ class DeBERTaRAGScorer:
             chunks,
             top_k_chunks=self.top_k_chunks,
             max_window_words=self.max_window_words,
+            use_contrastive_focus=self.use_contrastive_focus,
         )
         enc = self.tokenizer(
             pairs,
@@ -405,6 +451,9 @@ def train_deberta_rag(
     top_k_chunks: int = 2,
     max_length: int = 384,
     max_window_words: int = 220,
+    use_contrastive_focus: bool = True,
+    margin_loss_weight: float = 0.2,
+    margin: float = 0.5,
     seed: int = 42,
 ) -> dict[str, Any]:
     """Fine-tune DeBERTaRAGMultipleChoiceNet with listwise cross-entropy and val early-stopping."""
@@ -442,6 +491,7 @@ def train_deberta_rag(
         top_k_chunks=top_k_chunks,
         max_length=max_length,
         max_window_words=max_window_words,
+        use_contrastive_focus=use_contrastive_focus,
     )
     zero_shot_val, _, _ = evaluate_cached_split(scorer, val_canonical, context_cache)
     logger.info("Zero-shot val baseline before DL+RAG training: %s", zero_shot_val)
@@ -488,6 +538,7 @@ def train_deberta_rag(
                 chunks,
                 top_k_chunks=top_k_chunks,
                 max_window_words=max_window_words,
+                use_contrastive_focus=use_contrastive_focus,
             )
             enc = tokenizer(
                 pairs,
@@ -502,12 +553,21 @@ def train_deberta_rag(
                 num_options=len(OPTION_LETTERS),
                 chunks_per_option=top_k_chunks,
             )
-            target = torch.tensor(
-                [OPTION_LETTERS.index(q.answer)], dtype=torch.long, device=device
-            )
-            loss = F.cross_entropy(logits.unsqueeze(0), target, label_smoothing=0.05) / grad_accum_steps
+            target_idx = OPTION_LETTERS.index(q.answer)
+            target_tensor = torch.tensor([target_idx], dtype=torch.long, device=device)
+            ce_loss = F.cross_entropy(logits.unsqueeze(0), target_tensor)
+            if margin_loss_weight > 0:
+                mask_not_target = torch.ones(logits.shape[0], dtype=torch.bool, device=device)
+                mask_not_target[target_idx] = False
+                pos_logit = logits[target_idx]
+                hardest_neg = logits[mask_not_target].max()
+                margin_loss = F.relu(margin - (pos_logit - hardest_neg))
+                step_loss = (1.0 - margin_loss_weight) * ce_loss + margin_loss_weight * margin_loss
+            else:
+                step_loss = ce_loss
+            loss = step_loss / grad_accum_steps
             loss.backward()
-            running_loss += float(loss.item()) * grad_accum_steps
+            running_loss += float(step_loss.item())
 
             if step_idx % grad_accum_steps == 0 or step_idx == len(order):
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
@@ -543,6 +603,7 @@ def train_deberta_rag(
             "top_k_chunks": top_k_chunks,
             "max_length": max_length,
             "max_window_words": max_window_words,
+            "use_contrastive_focus": use_contrastive_focus,
             "state_dict": best_state,
             "best_val_map3": best_val_map3,
             "history": history,
