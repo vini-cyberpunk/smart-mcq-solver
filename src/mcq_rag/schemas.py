@@ -102,6 +102,7 @@ class IndexManifest(BaseModel):
     chunker_params: dict[str, Any]
     num_documents: int
     num_chunks: int
+    dense_passage_format: str = "text_only"
     created_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
 
 

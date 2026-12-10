@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections import Counter
 
 from mcq_rag.schemas import OPTION_LETTERS, MCQQuestion
@@ -110,9 +111,23 @@ def strip_prompt_wrappers(text: str, lowercase: bool = False) -> str:
     return cleaned.lower() if lowercase else cleaned
 
 
+_LEXICAL_HYPHEN_MAP: dict[int, str] = str.maketrans(
+    {
+        "\u2010": "-",
+        "\u2011": "-",
+        "\u2012": "-",
+        "\u2043": "-",
+    }
+)
+_LEXICAL_TOKEN_RE: re.Pattern[str] = re.compile(
+    r"[^\W_]+(?:[-/:][^\W_]+)*|[√≈→−±×÷≤≥≠∞∂∇∑∫°☉ℏ]"
+)
+
+
 def tokenize_lexical(text: str) -> list[str]:
-    """Tokenize text for BM25 and Jaccard matching, keeping alphanumeric acronyms & ratios."""
-    return re.findall(r"[a-z0-9]+(?:[-/:][a-z0-9]+)*", text.lower())
+    """Tokenize text for BM25 and Jaccard matching, keeping Greek/math symbols and hyphens."""
+    normalized = unicodedata.normalize("NFC", text).translate(_LEXICAL_HYPHEN_MAP).lower()
+    return _LEXICAL_TOKEN_RE.findall(normalized)
 
 
 def canonical_signature_tokens(question: MCQQuestion) -> set[str]:
@@ -185,79 +200,162 @@ def build_search_query(question: MCQQuestion, mode: str = "option_contrast") -> 
 _QUESTION_SCAFFOLDING: frozenset[str] = _STOPWORDS | frozenset(
     {
         "according",
+        "accurate",
         "accurately",
         "adoption",
+        "also",
         "appearing",
         "based",
         "behind",
+        "cannot",
         "cause",
         "concept",
         "defined",
+        "definition",
         "describe",
         "describes",
+        "did",
         "difference",
-        "effect",
+        "distinction",
         "estimated",
+        "example",
+        "examples",
         "explain",
+        "explanation",
         "fate",
         "formed",
         "impact",
+        "known",
         "main",
+        "many",
         "meaning",
         "most",
         "nature",
         "observed",
+        "one",
+        "other",
         "popular",
+        "possible",
         "problem",
         "proposed",
         "purpose",
         "reason",
+        "regards",
         "relationship",
         "role",
+        "several",
         "significance",
         "slightly",
-        "solution",
+        "some",
+        "specific",
         "statement",
+        "statements",
         "term",
+        "terms",
+        "there",
         "true",
+        "two",
+        "using",
         "view",
         "viewed",
+        "without",
     }
 )
 
 
 def extract_wiki_search_queries(
     prompt: str,
-    max_terms: int = 6,
+    max_terms: int = 24,
     extra_terms: list[str] | None = None,
 ) -> list[str]:
-    """Generate focused entity/keyword search queries ahead of full-sentence fallback."""
+    """Generate focused entity/keyword search queries ahead of full-sentence fallback.
+
+    Preserves full scientific phrases (including tail entities, quoted terms, and
+    capitalized multi-word entity spans) alongside option-contrast queries.
+    """
     stripped = strip_prompt_wrappers(prompt, lowercase=False)
-    # Extract alphanumeric/hyphenated content tokens, stripping question framing words
-    raw_tokens = re.findall(r"[A-Za-z0-9][A-Za-z0-9.-]*", stripped)
-    core_tokens = [
-        tok.rstrip(".,;:?")
-        for tok in raw_tokens
-        if tok.lower().rstrip(".,;:?") not in _QUESTION_SCAFFOLDING and len(tok.rstrip(".,;:?")) > 1
-    ]
+    normalized = unicodedata.normalize("NFC", stripped).translate(_LEXICAL_HYPHEN_MAP)
+
+    quoted_phrases: list[str] = []
+    for match in re.findall(r'"([^"]{2,80})"', normalized):
+        phrase = normalize_whitespace(match)
+        if phrase:
+            quoted_phrases.append(phrase)
+
+    raw_tokens = re.findall(r"[^\W_]+(?:[-.][^\W_]+)*", normalized)
+    core_tokens: list[str] = []
+    for raw in raw_tokens:
+        tok = raw.rstrip(".,;:?")
+        tl = tok.lower()
+        if (
+            len(tok) > 1
+            and tl not in _QUESTION_SCAFFOLDING
+            and (not core_tokens or core_tokens[-1].lower() != tl)
+        ):
+            core_tokens.append(tok)
+
+    entity_spans: list[str] = []
+    for span_match in re.finditer(
+        r"\b(?:[A-Z][^\W_.'-]+(?:-[^\W_.'-]+)*|[A-Z]{2,})(?:\s+(?:[A-Z][^\W_.'-]+(?:-[^\W_.'-]+)*|[A-Z]{2,}))+\b",
+        normalized,
+    ):
+        words = [
+            w for w in normalize_whitespace(span_match.group(0)).split() if w.lower() not in _QUESTION_SCAFFOLDING
+        ]
+        if len(words) >= 2:
+            entity_spans.append(" ".join(words))
 
     queries: list[str] = []
+    seen_queries_l: set[str] = set()
+
+    def _add_query(q_str: str) -> None:
+        cleaned_q = normalize_whitespace(q_str)
+        if cleaned_q and cleaned_q.lower() not in seen_queries_l:
+            seen_queries_l.add(cleaned_q.lower())
+            queries.append(cleaned_q)
+
     if core_tokens:
-        queries.append(" ".join(core_tokens[:max_terms]))
+        if len(core_tokens) <= max_terms:
+            _add_query(" ".join(core_tokens))
+        else:
+            _add_query(" ".join(core_tokens[:max_terms]))
+            _add_query(" ".join(core_tokens[-max_terms:]))
+
+    for phrase in quoted_phrases:
+        _add_query(f'"{phrase}"')
+        if len(phrase.split()) >= 2:
+            _add_query(phrase)
+
+    for span in entity_spans[:2]:
+        _add_query(span)
+
+    if len(core_tokens) > 4:
+        _add_query(" ".join(core_tokens[-4:]))
     if len(core_tokens) > 3:
-        queries.append(" ".join(core_tokens[:3]))
+        _add_query(" ".join(core_tokens[:4]))
+
     if extra_terms and core_tokens:
-        merged: list[str] = []
-        seen_l: set[str] = set()
-        for t in [*core_tokens[:3], *extra_terms[:3]]:
-            tl = t.lower()
-            if tl not in seen_l:
-                seen_l.add(tl)
-                merged.append(t)
-        extra_q = " ".join(merged)
-        if extra_q and extra_q not in queries:
-            queries.append(extra_q)
+        clean_extra = [
+            t
+            for t in extra_terms
+            if len(t) > 1 and not t.isdigit() and t.lower() not in _QUESTION_SCAFFOLDING
+        ]
+        if clean_extra:
+            anchor = (
+                core_tokens
+                if len(core_tokens) <= 6
+                else [*core_tokens[:3], *core_tokens[-3:]]
+            )
+            merged: list[str] = []
+            seen_l: set[str] = set()
+            for t in [*anchor, *clean_extra[:3]]:
+                tl = t.lower()
+                if tl not in seen_l:
+                    seen_l.add(tl)
+                    merged.append(t)
+            _add_query(" ".join(merged))
+
     # Keep stripped natural question as final fallback if needed
-    if stripped and stripped not in queries:
-        queries.append(stripped)
+    if stripped:
+        _add_query(stripped)
     return queries

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from contextlib import nullcontext
 from typing import Protocol
 
 import numpy as np
@@ -56,20 +57,72 @@ class LexicalOverlapReranker:
 
 
 class CrossEncoderReranker:
-    """Neural CrossEncoder reranker (`cross-encoder/ms-marco-MiniLM-L-6-v2` by default)."""
+    """Neural CrossEncoder reranker with CUDA FP16 acceleration and CPU-safe fallback."""
 
-    def __init__(self, model_name: str = "cross-encoder/ms-marco-MiniLM-L-6-v2", device: str | None = None) -> None:
+    def __init__(
+        self,
+        model_name: str = "cross-encoder/ms-marco-MiniLM-L-6-v2",
+        device: str | None = None,
+        *,
+        use_fp16: bool | None = None,
+        batch_size: int = 32,
+    ) -> None:
+        import torch
         from sentence_transformers import CrossEncoder
 
         self.model_name = model_name
-        self.model = CrossEncoder(model_name, device=device)
-        logger.info("Loaded CrossEncoder reranker: %s", model_name)
+        self.batch_size = batch_size
+        resolved_device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self.device = resolved_device
+        self.use_fp16 = (
+            resolved_device.startswith("cuda")
+            if use_fp16 is None
+            else (bool(use_fp16) and resolved_device.startswith("cuda"))
+        )
+        self.model = CrossEncoder(model_name, device=resolved_device)
+        if self.use_fp16:
+            try:
+                if hasattr(self.model, "half"):
+                    self.model.half()
+                elif getattr(self.model, "model", None) is not None:
+                    self.model.model.half()
+            except Exception as exc:
+                logger.warning(
+                    "Could not convert %s to FP16; falling back to autocast: %s",
+                    model_name,
+                    exc,
+                )
+        logger.info(
+            "Loaded CrossEncoder reranker: %s (device=%s, fp16=%s)",
+            model_name,
+            resolved_device,
+            self.use_fp16,
+        )
+
+    def _predict_scores(self, pairs: list[tuple[str, str]]) -> np.ndarray:
+        import torch
+
+        amp_ctx = (
+            torch.amp.autocast("cuda", dtype=torch.float16)
+            if self.use_fp16
+            else nullcontext()
+        )
+        with torch.inference_mode(), amp_ctx:
+            try:
+                raw = self.model.predict(
+                    pairs,
+                    batch_size=self.batch_size,
+                    show_progress_bar=False,
+                )
+            except TypeError:
+                raw = self.model.predict(pairs, show_progress_bar=False)
+        return np.asarray(raw, dtype=np.float64)
 
     def rerank(self, query: str, candidates: list[RetrievedChunk]) -> list[RetrievedChunk]:
         if not candidates:
             return []
         pairs = [(query, f"{c.chunk.title}: {c.chunk.text}") for c in candidates]
-        raw_scores = np.asarray(self.model.predict(pairs, show_progress_bar=False), dtype=np.float64)
+        raw_scores = self._predict_scores(pairs)
         order = np.argsort(-raw_scores, kind="stable").tolist()
         reranked: list[RetrievedChunk] = []
         for rank, idx in enumerate(order, start=1):
@@ -95,10 +148,7 @@ class CrossEncoderReranker:
             return self.rerank(clean_query, candidates)
         clean_pairs = [(clean_query, f"{c.chunk.title}: {c.chunk.text}") for c in candidates]
         opt_pairs = [(option_query, f"{c.chunk.title}: {c.chunk.text}") for c in candidates]
-        all_scores = np.asarray(
-            self.model.predict(clean_pairs + opt_pairs, show_progress_bar=False),
-            dtype=np.float64,
-        )
+        all_scores = self._predict_scores(clean_pairs + opt_pairs)
         n = len(candidates)
         clean_scores = all_scores[:n]
         opt_scores = all_scores[n:]

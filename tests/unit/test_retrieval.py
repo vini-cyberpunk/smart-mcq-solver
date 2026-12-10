@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -13,7 +14,8 @@ from mcq_rag.embeddings.embedder import HashingEmbedder
 from mcq_rag.retrieval.bm25 import BM25Retriever
 from mcq_rag.retrieval.dense import FAISSRetriever
 from mcq_rag.retrieval.hybrid import reciprocal_rank_fusion
-from mcq_rag.retrieval.index_store import IndexStore
+from mcq_rag.retrieval.index_store import IndexStore, _chunk_fingerprint
+from mcq_rag.schemas import Chunk
 
 
 def test_faiss_handles_small_corpus_empty_index_and_invalid_top_k() -> None:
@@ -107,3 +109,44 @@ def test_incremental_sibling_embedding_reuse(tmp_path: Path, monkeypatch: pytest
     # Only chunks belonging to the 4th document are encoded; first 3 docs are reused
     assert len(encoded_batches) == 1
     assert encoded_batches[0] < bundle_v2.manifest.num_chunks
+
+
+def test_dense_passage_includes_title_and_isolates_fingerprints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    docs = make_sample_documents()[:2]
+    cfg_v1 = AppConfig(embedding=EmbeddingConfig(backend="hashing", hashing_dim=64))
+    cfg_v1.data.knowledge_base_dir = tmp_path / "kb"
+    cfg_v1.data.index_name = "idx_title_v1"
+    embedder = HashingEmbedder(dimension=64)
+
+    encoded_inputs: list[str] = []
+    orig_encode = embedder.encode_passages
+
+    def capture_encode(texts: list[str], show_progress: bool = False):  # type: ignore[no-untyped-def]
+        encoded_inputs.extend(texts)
+        return orig_encode(texts, show_progress=show_progress)
+
+    monkeypatch.setattr(embedder, "encode_passages", capture_encode)
+    bundle_v1 = IndexStore.build_and_save(docs, embedder=embedder, config=cfg_v1)
+
+    assert bundle_v1.manifest.dense_passage_format == "title_colon_text"
+    assert encoded_inputs[0] == f"{bundle_v1.chunks[0].title}: {bundle_v1.chunks[0].text}"
+
+    # Fingerprint depends on title as well as chunk_id + text
+    c_a = Chunk(chunk_id="c0", doc_id="d1", title="Title One", chunk_index=0, text="Same body.")
+    c_b = Chunk(chunk_id="c0", doc_id="d1", title="Title Two", chunk_index=0, text="Same body.")
+    assert _chunk_fingerprint(c_a) != _chunk_fingerprint(c_b)
+
+    # Simulate legacy title-less manifest on disk: must NOT be silently reused
+    manifest_file = cfg_v1.index_dir() / "manifest.json"
+    raw_manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+    raw_manifest.pop("dense_passage_format", None)
+    manifest_file.write_text(json.dumps(raw_manifest), encoding="utf-8")
+
+    encoded_inputs.clear()
+    cfg_v2 = AppConfig(embedding=EmbeddingConfig(backend="hashing", hashing_dim=64))
+    cfg_v2.data.knowledge_base_dir = tmp_path / "kb"
+    cfg_v2.data.index_name = "idx_title_v2"
+    bundle_v2 = IndexStore.build_and_save(docs, embedder=embedder, config=cfg_v2)
+    assert len(encoded_inputs) == bundle_v2.manifest.num_chunks

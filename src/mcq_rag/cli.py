@@ -12,7 +12,7 @@ from typing import Annotated
 import typer
 import uvicorn
 
-from mcq_rag.api.app import build_runtime_solver, create_app
+from mcq_rag.api.app import SolverProtocol, build_runtime_solver, create_app
 from mcq_rag.config.settings import AppConfig, load_config
 from mcq_rag.embeddings.embedder import build_embedder
 from mcq_rag.evaluation.metrics import compute_mcq_metrics, compute_retrieval_metrics
@@ -361,15 +361,17 @@ def predict(
                         cache[str(rec["key"])] = (formatted, valid)
 
     mock_mode = cfg.generation.provider == "mock"
+    mock_solver: SinglePassRAGPipeline | None = None
+    runtime_solver: SolverProtocol | None = None
     if mock_mode:
-        solver = SinglePassRAGPipeline(
+        mock_solver = SinglePassRAGPipeline(
             None,
             None,
             cfg,
             llm_provider=MockLLMProvider(model_name=cfg.generation.model_name),
         )
     else:
-        solver = build_runtime_solver(cfg)
+        runtime_solver = build_runtime_solver(cfg)
     output_csv.parent.mkdir(parents=True, exist_ok=True)
     if not no_cache:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -387,12 +389,13 @@ def predict(
                 formatted_top3, is_valid = cache[key]
                 cache_hits += 1
             else:
-                if mock_mode:
-                    pred = solver.run(
+                if mock_solver is not None:
+                    pred = mock_solver.run(
                         q, closed_book=True, backfill_for_submission=True
                     )
                 else:
-                    pred = solver.run(q, backfill_for_submission=True)
+                    assert runtime_solver is not None
+                    pred = runtime_solver.run(q, backfill_for_submission=True)
                 formatted_top3 = pred.formatted_top3
                 is_valid = pred.is_valid_output
                 if not no_cache and cache_fh is not None and is_valid:
