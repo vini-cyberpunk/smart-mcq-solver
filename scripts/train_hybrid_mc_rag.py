@@ -70,7 +70,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--grad-accum-steps", type=_positive_int, default=8)
     parser.add_argument("--label-smoothing", type=float, default=0.05)
     parser.add_argument("--l2-sp-weight", type=float, default=1e-4)
-    parser.add_argument("--ema-decay", type=float, default=0.99)
+    parser.add_argument("--ema-decay", type=float, default=0.95)
     parser.add_argument("--cluster-weight-power", type=float, default=0.5)
     parser.add_argument("--no-slot-balance", action="store_true")
     parser.add_argument("--no-dedup-clean", action="store_true")

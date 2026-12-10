@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
+import pytest
 import torch
 import torch.nn as nn
 from tokenizers import Tokenizer
@@ -23,6 +24,7 @@ from mcq_rag.ingestion.dataset import assign_canonical_clusters, assign_grouped_
 from mcq_rag.preprocessing import MCQPreprocessingPipeline, PreprocessingConfig
 from mcq_rag.schemas import OPTION_LETTERS, MCQQuestion
 from mcq_rag.submission import validate_submission_rows
+from mcq_rag.training.cv_pipeline import compute_oof_metrics, logits_to_top3_strings
 from mcq_rag.training.dl_rag import RAGContextCache, question_signature
 from mcq_rag.training.hybrid_mc_rag import (
     HybridTrainingConfig,
@@ -32,6 +34,7 @@ from mcq_rag.training.hybrid_mc_rag import (
     fit_oof_meta_ranker,
     idf_salient_window,
     load_hybrid_delta_checkpoint,
+    predict_hybrid_logits,
     run_hybrid_5fold_cv,
     select_idf_evidence_pairs,
 )
@@ -452,8 +455,173 @@ def test_train_hybrid_cli_parser_defaults() -> None:
     assert args.rel_backbone == "cross-encoder/ms-marco-MiniLM-L-12-v2"
     assert args.folds == [0, 1, 2, 3, 4]
     assert args.l2_sp_weight == 1e-4
+    assert args.ema_decay == 0.95
     assert args.label_smoothing == 0.05
     assert args.cluster_weight_power == 0.5
     assert args.no_slot_balance is False
     assert args.resume is False
     assert (assign_canonical_clusters, assign_grouped_folds) is not None
+
+
+def test_regression_colliding_train_test_ids_do_not_overwrite_contexts(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Train IDs 1..N and Test IDs 1..M must never collide in RawContextIndex or CV."""
+    vocab_words = {"Choose", "the", "correct", "answer:"}
+    train_qs: list[MCQQuestion] = []
+    test_qs: list[MCQQuestion] = []
+    cache_entries: list[str] = []
+
+    seq_id = 1
+    for cid_idx in range(10):
+        gold = OPTION_LETTERS[cid_idx % 5]
+        topic = f"trtopic{cid_idx}"
+        vocab_words.update({topic, "evidence", f"dom{cid_idx}"})
+        opts: dict[str, Any] = {
+            opt: f"trchoice{cid_idx}{opt} {topic if opt == gold else f'trwrong{cid_idx}{opt}'}"
+            for opt in OPTION_LETTERS
+        }
+        for v in opts.values():
+            vocab_words.update(v.split())
+        q = MCQQuestion.from_record(
+            {"id": str(seq_id), "prompt": f"What is dom{cid_idx} {topic}?", **opts, "answer": gold}
+        )
+        seq_id += 1
+        train_qs.append(q)
+        cache_entries.append(
+            json.dumps(
+                {
+                    "sig": question_signature(q),
+                    "chunks": [{"chunk_id": f"train_c_{cid_idx}", "title": topic, "text": f"{topic} evidence", "rerank_score": 9.0}],
+                }
+            )
+        )
+
+    # Test questions intentionally reuse IDs "1", "2", "3", "4", "5" (exact collision with train_qs!)
+    for t_idx in range(5):
+        topic = f"tetopic{t_idx}"
+        vocab_words.update({topic, f"tedom{t_idx}"})
+        opts_t: dict[str, Any] = {
+            opt: f"techoice{t_idx}{opt} {topic if opt == 'A' else f'tewrong{t_idx}{opt}'}"
+            for opt in OPTION_LETTERS
+        }
+        for v in opts_t.values():
+            vocab_words.update(v.split())
+        tq = MCQQuestion.from_record(
+            {"id": str(t_idx + 1), "prompt": f"What is tedom{t_idx} {topic}?", **opts_t}
+        )
+        test_qs.append(tq)
+        cache_entries.append(
+            json.dumps(
+                {
+                    "sig": question_signature(tq),
+                    "chunks": [{"chunk_id": f"test_c_{t_idx}", "title": topic, "text": f"{topic} evidence", "rerank_score": 9.0}],
+                }
+            )
+        )
+
+    cache_path = tmp_path / "collide_ctx.jsonl"
+    cache_path.write_text("\n".join(cache_entries) + "\n", encoding="utf-8")
+    ctx_cache = RAGContextCache(cache_path)
+
+    # Duplicate ID within a single split must raise loudly
+    with pytest.raises(ValueError, match="Duplicate question_id"):
+        RawContextIndex.from_questions([train_qs[0], train_qs[0]], ctx_cache)
+
+    observed_premises: list[tuple[str, str]] = []
+    tok = _build_offline_tokenizer(sorted(vocab_words))
+
+    def _mock_model(name: str, **_kwargs: Any) -> nn.Module:
+        del name
+        return _DummyNLIBackbone(hidden_size=16, vocab_size=len(tok.get_vocab()) + 10)
+
+    monkeypatch.setattr(hybrid_mod.AutoTokenizer, "from_pretrained", lambda _name: tok)
+    monkeypatch.setattr(hybrid_mod.AutoModelForSequenceClassification, "from_pretrained", _mock_model)
+
+    orig_select = hybrid_mod.select_idf_evidence_pairs
+
+    def _spy_select(question: MCQQuestion, chunks: list[dict[str, Any]], **kwargs: Any) -> Any:
+        cids = ",".join(str(c.get("chunk_id", "")) for c in chunks)
+        observed_premises.append((question.prompt, cids))
+        return orig_select(question, chunks, **kwargs)
+
+    monkeypatch.setattr(hybrid_mod, "select_idf_evidence_pairs", _spy_select)
+
+    out_dir = tmp_path / "collide_out"
+    cfg = HybridTrainingConfig(
+        nli_backbone="dummy-nli",
+        rel_backbone=None,
+        n_splits=2,
+        epochs=1,
+        keep_last_n_layers=1,
+        top_k_chunks=1,
+        max_length=64,
+        max_window_words=32,
+        grad_accum_steps=2,
+        seed=42,
+    )
+    run_hybrid_5fold_cv(train_qs, test_qs, ctx_cache, out_dir, config=cfg, folds=[0, 1])
+
+    # Every train prompt (domX) must ONLY ever receive train_c_X, never test_c_X!
+    for prompt, cid_str in observed_premises:
+        if "tedom" in prompt:
+            assert cid_str.startswith("test_c_")
+        else:
+            assert cid_str.startswith("train_c_")
+
+
+def test_regression_canonical_rep_qids_preserved_and_nan_logits_rejected(tmp_path: Path) -> None:
+    opts: dict[str, Any] = {opt: f"opt_{opt}" for opt in OPTION_LETTERS}
+    # First row is wrapped; second row is the unwrapped canonical representative
+    q_wrapped = MCQQuestion.from_record(
+        {"id": "10", "prompt": "Choose the correct answer: What is X?", **opts, "answer": "A", "canonical_id": "C000"}
+    )
+    q_unwrapped = MCQQuestion.from_record(
+        {"id": "11", "prompt": "What is X?", **opts, "answer": "A", "canonical_id": "C000"}
+    )
+    canonical_rep_qids = {"11"}
+    clean_qs = MCQPreprocessingPipeline(PreprocessingConfig()).transform_eval([q_wrapped, q_unwrapped])
+    logits_by_qid = {
+        "10": np.array([4.0, 5.0, 0.0, 0.0, 0.0], dtype=np.float32),  # rank-2 on wrapped (0.5)
+        "11": np.array([5.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32),  # rank-1 on canonical (1.0)
+    }
+    metrics = compute_oof_metrics(clean_qs, logits_by_qid, canonical_rep_qids=canonical_rep_qids)
+    assert metrics["canonical"]["map3"] == 1.0
+    assert metrics["grouped"]["map3"] == 0.75
+
+    # NaN / Inf logits must fail loudly instead of silently ranking NaNs
+    with pytest.raises(ValueError, match="NaN or Inf"):
+        logits_to_top3_strings(np.array([[float("nan"), 1.0, 0.5, 0.2, 0.1]], dtype=np.float32))
+
+    # Non-negative meta-ranker weights & chunk-aware signature cache
+    rng = np.random.default_rng(7)
+    qs = [q_unwrapped.model_copy(update={"question_id": str(i), "canonical_id": f"C{i:03d}"}) for i in range(12)]
+    cid_to_fold = {f"C{i:03d}": i % 3 for i in range(12)}
+    f1 = rng.normal(size=(12, 5)).astype(np.float32)
+    f1[:, 0] += 3.0
+    f_collinear = f1 + 0.05 * rng.normal(size=(12, 5)).astype(np.float32)
+    meta = fit_oof_meta_ranker(
+        qs, cid_to_fold, [("f1", f1), ("f2", f_collinear)], [("f1", f1[:3]), ("f2", f_collinear[:3])], n_splits=3
+    )
+    assert all(w >= 0.0 for w in meta["mean_weights"].values())
+
+    # Chunk-keyed prediction cache must not alias identical questions with different chunks
+    tok = _build_offline_tokenizer(["What", "is", "X?", "opt_A", "opt_B", "opt_C", "opt_D", "opt_E", "alpha", "beta"])
+    net = RegularizedEvidenceMCNet(_DummyNLIBackbone(hidden_size=16, vocab_size=32), hidden_size=16, interaction_dim=8, num_heads=2)
+    q_dup1 = q_unwrapped.model_copy(update={"question_id": "d1"})
+    q_dup2 = q_unwrapped.model_copy(update={"question_id": "d2"})
+    chunks_map = {
+        "d1": [{"chunk_id": "c_alpha", "title": "alpha", "text": "alpha alpha", "rerank_score": 5.0}],
+        "d2": [{"chunk_id": "c_beta", "title": "beta", "text": "beta beta", "rerank_score": 5.0}],
+    }
+    out = predict_hybrid_logits(net, tok, [q_dup1, q_dup2], chunks_map, torch.device("cpu"), top_k_chunks=1, max_length=32, max_window_words=16)
+    assert not np.allclose(out[0], out[1])
+
+    # Corrupted checkpoint missing head keys must raise RuntimeError
+    bad_ckpt = tmp_path / "bad_delta.pt"
+    torch.save({"backbone_name": "unused", "delta_state_dict": {}}, bad_ckpt)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(hybrid_mod.AutoTokenizer, "from_pretrained", lambda _n: tok)
+        mp.setattr(hybrid_mod.AutoModelForSequenceClassification, "from_pretrained", lambda _n: _DummyNLIBackbone(hidden_size=16, vocab_size=32))
+        with pytest.raises(RuntimeError, match="missing head parameters"):
+            load_hybrid_delta_checkpoint(bad_ckpt)

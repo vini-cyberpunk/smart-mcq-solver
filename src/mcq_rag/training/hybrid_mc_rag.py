@@ -86,7 +86,7 @@ class HybridTrainingConfig(BaseModel):
     grad_accum_steps: int = Field(default=8, ge=1)
     label_smoothing: float = Field(default=0.05, ge=0.0, lt=0.5)
     l2_sp_weight: float = Field(default=1e-4, ge=0.0)
-    ema_decay: float = Field(default=0.99, ge=0.0, lt=1.0)
+    ema_decay: float = Field(default=0.95, ge=0.0, lt=1.0)
     cluster_weight_power: float = Field(default=0.5, ge=0.0, le=2.0)
     balance_option_slots: bool = True
     deduplicate_clean_realizations: bool = True
@@ -111,6 +111,10 @@ class RawContextIndex:
         chunks_by_qid: dict[str, list[dict[str, Any]]] = {}
         raw_sig_by_qid: dict[str, str] = {}
         for q in questions:
+            if q.question_id in chunks_by_qid:
+                raise ValueError(
+                    f"Duplicate question_id {q.question_id!r} inside single RawContextIndex split."
+                )
             raw_sig_by_qid[q.question_id] = question_signature(q)
             chunks_by_qid[q.question_id] = context_cache.get(q) or []
         return cls(chunks_by_qid=chunks_by_qid, raw_sig_by_qid=raw_sig_by_qid)
@@ -462,6 +466,14 @@ def load_hybrid_delta_checkpoint(
     net = RegularizedEvidenceMCNet(backbone).float()
 
     delta_fp32 = {k: v.float() for k, v in ckpt["delta_state_dict"].items()}
+    expected_head = {
+        name for name, _ in net.named_parameters() if not name.startswith("backbone.")
+    }
+    missing_head = expected_head - set(delta_fp32)
+    if missing_head:
+        raise RuntimeError(
+            f"Delta checkpoint {delta_ckpt_path} is missing head parameters: {sorted(missing_head)}"
+        )
     _, unexpected = net.load_state_dict(delta_fp32, strict=False)
     if unexpected:
         raise RuntimeError(f"Unexpected keys in delta checkpoint {delta_ckpt_path}: {unexpected}")
@@ -486,13 +498,14 @@ def predict_hybrid_logits(
 ) -> np.ndarray:
     """Compute `[N, 5]` logits using `raw_chunks_by_qid` and signature deduplication."""
     net.eval()
-    sig_cache: dict[str, np.ndarray] = {}
+    sig_cache: dict[tuple[str, tuple[str, ...]], np.ndarray] = {}
     outputs: list[np.ndarray] = []
 
     for q in questions:
-        sig = question_signature(q)
-        if sig not in sig_cache:
-            chunks = raw_chunks_by_qid.get(q.question_id, [])
+        chunks = raw_chunks_by_qid.get(q.question_id, [])
+        chunk_key = tuple(str(ch.get("chunk_id", "")) for ch in chunks[:top_k_chunks])
+        cache_key = (question_signature(q), chunk_key)
+        if cache_key not in sig_cache:
             pairs, rr_mat = select_idf_evidence_pairs(
                 q,
                 chunks,
@@ -515,8 +528,8 @@ def predict_hybrid_logits(
                 num_options=len(OPTION_LETTERS),
                 chunks_per_option=top_k_chunks,
             )
-            sig_cache[sig] = logits.detach().float().cpu().numpy().astype(np.float32)
-        outputs.append(sig_cache[sig])
+            sig_cache[cache_key] = logits.detach().float().cpu().numpy().astype(np.float32)
+        outputs.append(sig_cache[cache_key])
 
     if not outputs:
         return np.zeros((0, len(OPTION_LETTERS)), dtype=np.float32)
@@ -527,7 +540,8 @@ def _ensure_zeroshot_logits(
     backbone_name: str,
     train_eval_qs: Sequence[MCQQuestion],
     test_eval_qs: Sequence[MCQQuestion],
-    raw_chunks_by_qid: Mapping[str, list[dict[str, Any]]],
+    train_chunks_by_qid: Mapping[str, list[dict[str, Any]]],
+    test_chunks_by_qid: Mapping[str, list[dict[str, Any]]],
     family_dir: Path,
     device: torch.device,
     *,
@@ -538,13 +552,19 @@ def _ensure_zeroshot_logits(
 ) -> tuple[np.ndarray, np.ndarray]:
     zs_tr_path = family_dir / "zeroshot_train.npz"
     zs_te_path = family_dir / "zeroshot_test.npz"
+    expected_tr_ids = [q.question_id for q in train_eval_qs]
+    expected_te_ids = [q.question_id for q in test_eval_qs]
     if resume and zs_tr_path.is_file() and zs_te_path.is_file():
         tr_npz = np.load(zs_tr_path, allow_pickle=False)
         te_npz = np.load(zs_te_path, allow_pickle=False)
-        return (
-            np.asarray(tr_npz["logits"], dtype=np.float32),
-            np.asarray(te_npz["logits"], dtype=np.float32),
-        )
+        if (
+            [str(x) for x in tr_npz["ids"]] == expected_tr_ids
+            and [str(x) for x in te_npz["ids"]] == expected_te_ids
+        ):
+            return (
+                np.asarray(tr_npz["logits"], dtype=np.float32),
+                np.asarray(te_npz["logits"], dtype=np.float32),
+            )
 
     tokenizer = AutoTokenizer.from_pretrained(backbone_name)
     backbone = AutoModelForSequenceClassification.from_pretrained(backbone_name).float()
@@ -555,7 +575,7 @@ def _ensure_zeroshot_logits(
         net,
         tokenizer,
         train_eval_qs,
-        raw_chunks_by_qid,
+        train_chunks_by_qid,
         device,
         top_k_chunks=top_k_chunks,
         max_length=max_length,
@@ -565,7 +585,7 @@ def _ensure_zeroshot_logits(
         net,
         tokenizer,
         test_eval_qs,
-        raw_chunks_by_qid,
+        test_chunks_by_qid,
         device,
         top_k_chunks=top_k_chunks,
         max_length=max_length,
@@ -574,12 +594,12 @@ def _ensure_zeroshot_logits(
     family_dir.mkdir(parents=True, exist_ok=True)
     np.savez(
         zs_tr_path,
-        ids=np.array([q.question_id for q in train_eval_qs]),
+        ids=np.array(expected_tr_ids),
         logits=tr_logits,
     )
     np.savez(
         zs_te_path,
-        ids=np.array([q.question_id for q in test_eval_qs]),
+        ids=np.array(expected_te_ids),
         logits=te_logits,
     )
     del net
@@ -595,7 +615,9 @@ def _train_family_fold(
     fold_train_raw: list[MCQQuestion],
     fold_val_clean: list[MCQQuestion],
     test_clean: list[MCQQuestion],
-    raw_chunks_by_qid: Mapping[str, list[dict[str, Any]]],
+    train_chunks_by_qid: Mapping[str, list[dict[str, Any]]],
+    test_chunks_by_qid: Mapping[str, list[dict[str, Any]]],
+    canonical_rep_qids: set[str],
     pipeline: MCQPreprocessingPipeline,
     fold_dir: Path,
     cfg: HybridTrainingConfig,
@@ -609,7 +631,9 @@ def _train_family_fold(
     train_batch = pipeline.fit_transform_train(fold_train_raw)
     train_qs = train_batch.questions
     train_weights = train_batch.sample_weights
-    val_canonical = select_canonical_representatives(fold_val_clean)
+    val_canonical = [q for q in fold_val_clean if q.question_id in canonical_rep_qids]
+    if not val_canonical:
+        val_canonical = select_canonical_representatives(fold_val_clean)
 
     tokenizer = AutoTokenizer.from_pretrained(backbone_name)
     backbone = AutoModelForSequenceClassification.from_pretrained(backbone_name).float()
@@ -655,7 +679,7 @@ def _train_family_fold(
             model,
             tokenizer,
             val_canonical,
-            raw_chunks_by_qid,
+            train_chunks_by_qid,
             device,
             top_k_chunks=cfg.top_k_chunks,
             max_length=cfg.max_length,
@@ -666,7 +690,9 @@ def _train_family_fold(
                 if name in backup:
                     param.data.copy_(backup[name])
         by_qid = {q.question_id: val_logits[i] for i, q in enumerate(val_canonical)}
-        return compute_oof_metrics(val_canonical, by_qid)["canonical"]
+        return compute_oof_metrics(
+            val_canonical, by_qid, canonical_rep_qids=canonical_rep_qids
+        )["canonical"]
 
     def _snapshot_delta_state(
         model: RegularizedEvidenceMCNet,
@@ -725,18 +751,20 @@ def _train_family_fold(
 
     history: list[dict[str, Any]] = [{"epoch": 0, "val_canonical": zero_shot_val}]
     t0 = time.perf_counter()
+    opt_step = 0
 
     for epoch in range(1, cfg.epochs + 1):
         net.train()
         order = rng.permutation(len(train_qs)).tolist()
         running_loss = 0.0
+        accum_micro = 0
         optimizer.zero_grad()
 
         for step_idx, q_idx in enumerate(order, start=1):
             q = train_qs[q_idx]
             assert q.answer is not None
             sample_w = float(train_weights[q_idx])
-            chunks = raw_chunks_by_qid.get(q.question_id, [])
+            chunks = train_chunks_by_qid.get(q.question_id, [])
             pairs, rr_mat = select_idf_evidence_pairs(
                 q,
                 chunks,
@@ -766,30 +794,32 @@ def _train_family_fold(
                 target_tensor,
                 label_smoothing=cfg.label_smoothing,
             )
-            if cfg.l2_sp_weight > 0.0 and l2_anchor:
-                anchor_pen = torch.tensor(0.0, device=device)
-                for b_name, b_param in net.backbone.named_parameters():
-                    if b_name in l2_anchor:
-                        anchor_pen = anchor_pen + (b_param - l2_anchor[b_name]).pow(2).sum()
-                step_loss = ce_loss + cfg.l2_sp_weight * anchor_pen
-            else:
-                step_loss = ce_loss
-
-            loss = step_loss / cfg.grad_accum_steps
+            loss = ce_loss / cfg.grad_accum_steps
             loss.backward()
             running_loss += float(ce_loss.item())
+            accum_micro += 1
 
             if step_idx % cfg.grad_accum_steps == 0 or step_idx == len(order):
+                if cfg.l2_sp_weight > 0.0 and l2_anchor:
+                    scale = float(accum_micro) / float(cfg.grad_accum_steps)
+                    anchor_pen = torch.tensor(0.0, device=device)
+                    for b_name, b_param in net.backbone.named_parameters():
+                        if b_name in l2_anchor:
+                            anchor_pen = anchor_pen + (b_param - l2_anchor[b_name]).pow(2).sum()
+                    (cfg.l2_sp_weight * scale * anchor_pen).backward()
                 torch.nn.utils.clip_grad_norm_(net.parameters(), max_norm=1.0)
                 optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad()
+                accum_micro = 0
+                opt_step += 1
                 if cfg.ema_decay > 0.0:
+                    eff_decay = min(cfg.ema_decay, (1.0 + opt_step) / (10.0 + opt_step))
                     with torch.no_grad():
                         for name, param in net.named_parameters():
                             if name in ema_shadow:
-                                ema_shadow[name].mul_(cfg.ema_decay).add_(
-                                    param.detach(), alpha=1.0 - cfg.ema_decay
+                                ema_shadow[name].mul_(eff_decay).add_(
+                                    param.detach(), alpha=1.0 - eff_decay
                                 )
 
         val_metrics = _eval_with_ema(net, ema_shadow, use_ema=cfg.ema_decay > 0.0)
@@ -816,7 +846,7 @@ def _train_family_fold(
         best_net,
         best_tok,
         fold_val_clean,
-        raw_chunks_by_qid,
+        train_chunks_by_qid,
         device,
         top_k_chunks=cfg.top_k_chunks,
         max_length=cfg.max_length,
@@ -826,7 +856,7 @@ def _train_family_fold(
         best_net,
         best_tok,
         test_clean,
-        raw_chunks_by_qid,
+        test_chunks_by_qid,
         device,
         top_k_chunks=cfg.top_k_chunks,
         max_length=cfg.max_length,
@@ -849,6 +879,7 @@ def _train_family_fold(
     oof_metrics = compute_oof_metrics(
         fold_val_clean,
         {q.question_id: oof_logits[i] for i, q in enumerate(fold_val_clean)},
+        canonical_rep_qids=canonical_rep_qids,
     )
     print(f"[{family_tag}][Fold {fold}] Complete | OOF={oof_metrics}", flush=True)
 
@@ -963,7 +994,8 @@ def _fit_convex_listwise_ranker(
 
     init_w = np.zeros(n_feats, dtype=np.float64)
     init_w[0] = 1.0
-    res = minimize(_loss_and_grad, init_w, jac=True, method="L-BFGS-B")
+    bounds = [(0.0, None)] * n_feats
+    res = minimize(_loss_and_grad, init_w, jac=True, method="L-BFGS-B", bounds=bounds)
     return np.asarray(res.x, dtype=np.float64)
 
 
@@ -1097,10 +1129,12 @@ def run_hybrid_5fold_cv(
     output_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    # 1. Capture raw RAGContextCache bindings BEFORE cleaning or slot permutation!
-    raw_ctx = RawContextIndex.from_questions([*train_questions, *test_questions], context_cache)
-    raw_train_hits = sum(1 for q in train_questions if raw_ctx.chunks_by_qid[q.question_id])
-    raw_test_hits = sum(1 for q in test_questions if raw_ctx.chunks_by_qid[q.question_id])
+    # 1. Capture raw RAGContextCache bindings SEPARATELY per split BEFORE cleaning/permutation!
+    # Note: train.csv (1..2000) and test.csv (1..500) share colliding numeric IDs!
+    train_ctx = RawContextIndex.from_questions(train_questions, context_cache)
+    test_ctx = RawContextIndex.from_questions(test_questions, context_cache)
+    raw_train_hits = sum(1 for q in train_questions if train_ctx.chunks_by_qid[q.question_id])
+    raw_test_hits = sum(1 for q in test_questions if test_ctx.chunks_by_qid[q.question_id])
     print(
         f"Bound raw RAGContextCache hits -> train={raw_train_hits}/{len(train_questions)} | "
         f"test={raw_test_hits}/{len(test_questions)}",
@@ -1110,6 +1144,9 @@ def run_hybrid_5fold_cv(
     # 2. Assign canonical clusters & deterministic 5-fold StratifiedGroupKFold on raw train
     clustered_raw, cluster_audit = assign_canonical_clusters(train_questions)
     cid_to_fold = assign_grouped_folds(clustered_raw, n_splits=cfg.n_splits, seed=cfg.seed)
+    canonical_rep_qids = {
+        q.question_id for q in select_canonical_representatives(clustered_raw)
+    }
 
     # 3. Build Transformer-safe preprocessing pipeline (clean eval views once; train views per fold)
     prep_cfg = PreprocessingConfig(
@@ -1140,7 +1177,8 @@ def run_hybrid_5fold_cv(
             backbone_name,
             train_clean_eval,
             test_clean_eval,
-            raw_ctx.chunks_by_qid,
+            train_ctx.chunks_by_qid,
+            test_ctx.chunks_by_qid,
             fam_dir,
             device,
             top_k_chunks=cfg.top_k_chunks,
@@ -1153,6 +1191,7 @@ def run_hybrid_5fold_cv(
         zs_metrics = compute_oof_metrics(
             train_clean_eval,
             {q.question_id: zs_tr[i] for i, q in enumerate(train_clean_eval)},
+            canonical_rep_qids=canonical_rep_qids,
         )
         print(f"[{family_tag}] Zero-shot baseline={zs_metrics}", flush=True)
 
@@ -1182,7 +1221,9 @@ def run_hybrid_5fold_cv(
                         str(qid): np.asarray(oof_npz["logits"][i], dtype=np.float32)
                         for i, qid in enumerate(oof_npz["ids"])
                     }
-                    oof_m = compute_oof_metrics(fold_val_clean, oof_map)
+                    oof_m = compute_oof_metrics(
+                        fold_val_clean, oof_map, canonical_rep_qids=canonical_rep_qids
+                    )
                     print(f"[{family_tag}][Fold {f}] Resumed OOF={oof_m}", flush=True)
                     fold_summaries.append(
                         {"fold": f, "resumed": True, "oof_metrics": oof_m}
@@ -1197,7 +1238,9 @@ def run_hybrid_5fold_cv(
                         fold_train_raw,
                         fold_val_clean,
                         test_clean_eval,
-                        raw_ctx.chunks_by_qid,
+                        train_ctx.chunks_by_qid,
+                        test_ctx.chunks_by_qid,
+                        canonical_rep_qids,
                         pipeline,
                         fold_dir,
                         cfg,
@@ -1217,6 +1260,7 @@ def run_hybrid_5fold_cv(
                 for i, q in enumerate(train_clean_eval)
                 if cid_to_fold[q.canonical_id or q.question_id] in completed_set
             },
+            canonical_rep_qids=canonical_rep_qids,
         )
         family_reports[family_tag] = {
             "backbone": backbone_name,
@@ -1229,15 +1273,16 @@ def run_hybrid_5fold_cv(
 
     # 4. Extract permutation-invariant statistical minimal-pair evidence alignment features
     stat_train = _compute_stat_feature_matrices(
-        train_clean_eval, raw_ctx.chunks_by_qid, top_k_chunks=cfg.top_k_chunks
+        train_clean_eval, train_ctx.chunks_by_qid, top_k_chunks=cfg.top_k_chunks
     )
     stat_test = _compute_stat_feature_matrices(
-        test_clean_eval, raw_ctx.chunks_by_qid, top_k_chunks=cfg.top_k_chunks
+        test_clean_eval, test_ctx.chunks_by_qid, top_k_chunks=cfg.top_k_chunks
     )
     stat_combined_train = 0.5 * stat_train["stat_idf_uni"] + 0.5 * stat_train["stat_idf_bi"]
     stat_metrics = compute_oof_metrics(
         train_clean_eval,
         {q.question_id: stat_combined_train[i] for i, q in enumerate(train_clean_eval)},
+        canonical_rep_qids=canonical_rep_qids,
     )
 
     # 5. Fit strictly out-of-fold permutation-invariant convex meta-ranker
@@ -1281,13 +1326,15 @@ def run_hybrid_5fold_cv(
     hybrid_oof_logits = meta_out["oof_logits"]
     hybrid_test_logits = meta_out["test_logits"]
 
+    active_indices = [
+        i
+        for i, q in enumerate(train_clean_eval)
+        if cid_to_fold[q.canonical_id or q.question_id] in active_folds
+    ]
     hybrid_oof_metrics = compute_oof_metrics(
         train_clean_eval,
-        {
-            q.question_id: hybrid_oof_logits[i]
-            for i, q in enumerate(train_clean_eval)
-            if cid_to_fold[q.canonical_id or q.question_id] in active_folds
-        },
+        {train_clean_eval[i].question_id: hybrid_oof_logits[i] for i in active_indices},
+        canonical_rep_qids=canonical_rep_qids,
     )
     print(
         f"[Hybrid Meta-Ranker] OOF={hybrid_oof_metrics} | weights={meta_out['mean_weights']}",
@@ -1296,10 +1343,10 @@ def run_hybrid_5fold_cv(
 
     np.savez(
         output_dir / "oof_logits.npz",
-        ids=np.array([q.question_id for q in train_clean_eval]),
-        logits=hybrid_oof_logits,
-        canonical_ids=np.array([q.canonical_id or "" for q in train_clean_eval]),
-        answers=np.array([q.answer or "" for q in train_clean_eval]),
+        ids=np.array([train_clean_eval[i].question_id for i in active_indices]),
+        logits=hybrid_oof_logits[active_indices],
+        canonical_ids=np.array([train_clean_eval[i].canonical_id or "" for i in active_indices]),
+        answers=np.array([train_clean_eval[i].answer or "" for i in active_indices]),
     )
     np.savez(
         output_dir / "test_logits_mean.npz",

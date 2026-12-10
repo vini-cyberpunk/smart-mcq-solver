@@ -52,8 +52,11 @@ def z_normalize_logits(logits: np.ndarray) -> np.ndarray:
 
 def logits_to_top3_strings(logits: np.ndarray) -> list[str]:
     """Convert `[N, 5]` logits into Kaggle top-3 space-delimited option strings."""
+    arr = np.asarray(logits, dtype=np.float32)
+    if arr.size > 0 and not bool(np.all(np.isfinite(arr))):
+        raise ValueError("Cannot convert logits to predictions: array contains NaN or Inf.")
     preds: list[str] = []
-    for row in logits:
+    for row in arr:
         ranked = [
             opt
             for _, opt in sorted(zip(row.tolist(), OPTION_LETTERS, strict=True), reverse=True)[:3]
@@ -65,6 +68,8 @@ def logits_to_top3_strings(logits: np.ndarray) -> list[str]:
 def compute_oof_metrics(
     questions: list[MCQQuestion],
     logits_by_qid: dict[str, np.ndarray],
+    *,
+    canonical_rep_qids: set[str] | None = None,
 ) -> dict[str, dict[str, float]]:
     """Compute both grouped (all rows) and canonical-cluster OOF MAP@3 and Top-1 accuracy."""
     eval_qs = [q for q in questions if q.question_id in logits_by_qid and q.answer is not None]
@@ -92,7 +97,10 @@ def compute_oof_metrics(
             "top1_accuracy": round(float(np.mean(t1)), 4),
         }
 
-    canonical_reps = select_canonical_representatives(eval_qs)
+    if canonical_rep_qids is not None:
+        canonical_reps = [q for q in eval_qs if q.question_id in canonical_rep_qids]
+    else:
+        canonical_reps = select_canonical_representatives(eval_qs)
     return {
         "grouped": _score_subset(eval_qs),
         "canonical": _score_subset(canonical_reps),
