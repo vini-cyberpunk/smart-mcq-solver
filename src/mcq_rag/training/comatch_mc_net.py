@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import json
 import math
+import os
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -400,6 +401,43 @@ def _release_vram() -> None:
         torch.cuda.empty_cache()
 
 
+def _atomic_torch_save(payload: dict[str, Any], target_path: Path) -> None:
+    """Atomically write a PyTorch checkpoint via a temporary file + `os.replace`."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target_path.with_name(f"{target_path.name}.tmp")
+    torch.save(payload, tmp_path)
+    os.replace(tmp_path, target_path)
+
+
+def _optimizer_state_to_device(
+    state_dict: dict[str, Any],
+    target_device: torch.device,
+) -> dict[str, Any]:
+    """Copy optimizer state dict while placing tensor slots on `target_device`."""
+    moved_state: dict[Any, dict[str, Any]] = {}
+    for param_id, slot in state_dict.get("state", {}).items():
+        moved_slot: dict[str, Any] = {}
+        for k, v in slot.items():
+            if isinstance(v, torch.Tensor):
+                # PyTorch AdamW expects scalar `step` tensor on CPU unless capturable=True
+                dst = (
+                    torch.device("cpu")
+                    if (k == "step" and target_device.type != "cpu" and v.device.type == "cpu")
+                    else target_device
+                )
+                moved_slot[k] = v.detach().to(dst).clone()
+            else:
+                moved_slot[k] = v
+        moved_state[param_id] = moved_slot
+    return {
+        "state": moved_state,
+        "param_groups": [
+            {k: (list(v) if isinstance(v, list) else v) for k, v in grp.items()}
+            for grp in state_dict.get("param_groups", [])
+        ],
+    }
+
+
 def build_llrd_optimizer_param_groups(
     net: CoMatchingOptionContrastNet,
     *,
@@ -671,6 +709,9 @@ def _train_single_fold(
     fold_dir: Path,
     cfg: CoMatchTrainingConfig,
     device: torch.device,
+    *,
+    resume: bool = False,
+    resume_ckpt: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     fold_seed = cfg.seed + fold
     torch.manual_seed(fold_seed)
@@ -727,34 +768,13 @@ def _train_single_fold(
             val_canonical, by_qid, canonical_rep_qids=canonical_rep_qids
         )["canonical"]
 
-    zero_shot_val = _eval_val_canonical(net)
-    best_val_map3 = float(zero_shot_val["map3"])
-    best_delta = extract_comatch_delta_state(net)
-    print(f"[CoMatch][Fold {fold}] Epoch 0 | val_canonical={zero_shot_val}", flush=True)
-
-    param_groups = build_llrd_optimizer_param_groups(
-        net,
-        backbone_lr=cfg.backbone_lr,
-        head_lr=cfg.head_lr,
-        gate_lr=cfg.gate_lr,
-        llrd=cfg.llrd,
-        keep_last_n_layers=cfg.keep_last_n_layers,
-    )
-    optimizer = torch.optim.AdamW(param_groups)
-    total_updates = max(1, math.ceil(len(train_qs) / cfg.grad_accum_steps) * cfg.epochs)
-    warmup_steps = int(round(cfg.warmup_ratio * total_updates))
-    scheduler = get_cosine_schedule_with_warmup(
-        optimizer,
-        num_warmup_steps=warmup_steps,
-        num_training_steps=total_updates,
-    )
-
     fold_dir.mkdir(parents=True, exist_ok=True)
     delta_path = fold_dir / "best_delta.pt"
+    last_ckpt_path = fold_dir / "last_checkpoint.pt"
     sep_token_id = net.sep_token_id
 
     def _save_delta(state: dict[str, torch.Tensor], best_map3: float) -> None:
-        torch.save(
+        _atomic_torch_save(
             {
                 "backbone_name": cfg.backbone_name,
                 "fold": fold,
@@ -774,7 +794,90 @@ def _train_single_fold(
             delta_path,
         )
 
-    _save_delta(best_delta, best_val_map3)
+    param_groups = build_llrd_optimizer_param_groups(
+        net,
+        backbone_lr=cfg.backbone_lr,
+        head_lr=cfg.head_lr,
+        gate_lr=cfg.gate_lr,
+        llrd=cfg.llrd,
+        keep_last_n_layers=cfg.keep_last_n_layers,
+    )
+    orig_initial_lrs = [float(g["lr"]) for g in param_groups]
+    optimizer = torch.optim.AdamW(param_groups)
+    updates_per_epoch = max(1, math.ceil(len(train_qs) / cfg.grad_accum_steps))
+    total_updates = updates_per_epoch * cfg.epochs
+    warmup_steps = int(round(cfg.warmup_ratio * total_updates))
+
+    active_ckpt = resume_ckpt
+    if resume and active_ckpt is None and last_ckpt_path.is_file():
+        active_ckpt = torch.load(last_ckpt_path, map_location="cpu", weights_only=False)
+
+    resumed_from_epoch = False
+    if resume and active_ckpt is not None:
+        ckpt_epoch = int(active_ckpt["epoch"])
+        ckpt_planned = int(active_ckpt.get("planned_epochs", ckpt_epoch))
+        delta_fp32 = {k: v.float() for k, v in active_ckpt["delta_state_dict"].items()}
+        _, unexpected = net.load_state_dict(delta_fp32, strict=False)
+        if unexpected:
+            raise RuntimeError(f"Unexpected keys in {last_ckpt_path}: {unexpected}")
+
+        scheduler = get_cosine_schedule_with_warmup(
+            optimizer,
+            num_warmup_steps=warmup_steps,
+            num_training_steps=total_updates,
+        )
+        restored_opt = _optimizer_state_to_device(active_ckpt["optimizer_state_dict"], device)
+        optimizer.load_state_dict(restored_opt)
+
+        if cfg.epochs == ckpt_planned and "scheduler_state_dict" in active_ckpt:
+            scheduler.load_state_dict(active_ckpt["scheduler_state_dict"])
+            for grp, lr_val in zip(
+                optimizer.param_groups, scheduler.get_last_lr(), strict=True
+            ):
+                grp["lr"] = lr_val
+        elif cfg.epochs > ckpt_planned:
+            remaining_epochs = max(1, cfg.epochs - ckpt_epoch)
+            remaining_updates = updates_per_epoch * remaining_epochs
+            for grp, init_lr in zip(optimizer.param_groups, orig_initial_lrs, strict=True):
+                ext_lr = 0.35 * init_lr
+                grp["lr"] = ext_lr
+                grp["initial_lr"] = ext_lr
+            scheduler = get_cosine_schedule_with_warmup(
+                optimizer,
+                num_warmup_steps=0,
+                num_training_steps=remaining_updates,
+            )
+
+        if "rng_bit_generator_state" in active_ckpt:
+            rng.bit_generator.state = active_ckpt["rng_bit_generator_state"]
+
+        best_val_map3 = float(active_ckpt["best_val_canonical_map3"])
+        history = list(active_ckpt.get("history", []))
+        prior_elapsed_s = float(active_ckpt.get("elapsed_s", 0.0))
+        start_epoch = ckpt_epoch + 1
+        resumed_from_epoch = True
+        if not delta_path.is_file():
+            _save_delta(extract_comatch_delta_state(net), best_val_map3)
+        print(
+            f"[CoMatch][Fold {fold}] Resumed checkpoint from epoch={ckpt_epoch} "
+            f"(planned={ckpt_planned} -> target={cfg.epochs}) | "
+            f"best_val_map3={best_val_map3:.4f} | next_epoch={start_epoch}",
+            flush=True,
+        )
+    else:
+        scheduler = get_cosine_schedule_with_warmup(
+            optimizer,
+            num_warmup_steps=warmup_steps,
+            num_training_steps=total_updates,
+        )
+        zero_shot_val = _eval_val_canonical(net)
+        best_val_map3 = float(zero_shot_val["map3"])
+        best_delta = extract_comatch_delta_state(net)
+        print(f"[CoMatch][Fold {fold}] Epoch 0 | val_canonical={zero_shot_val}", flush=True)
+        _save_delta(best_delta, best_val_map3)
+        history = [{"epoch": 0, "val_canonical": zero_shot_val}]
+        prior_elapsed_s = 0.0
+        start_epoch = 1
 
     # Pre-align precomputed zero-shot teacher logits to each post-permutation training question
     aligned_teacher_by_idx: list[np.ndarray] = [
@@ -786,11 +889,10 @@ def _train_single_fold(
         for q in train_qs
     ]
 
-    history: list[dict[str, Any]] = [{"epoch": 0, "val_canonical": zero_shot_val}]
     t0 = time.perf_counter()
     temp = cfg.kl_temperature
 
-    for epoch in range(1, cfg.epochs + 1):
+    for epoch in range(start_epoch, cfg.epochs + 1):
         net.train()
         order = rng.permutation(len(train_qs)).tolist()
         running_loss = 0.0
@@ -855,7 +957,7 @@ def _train_single_fold(
         avg_loss = round(running_loss / n_steps, 4)
         avg_ce = round(running_ce / n_steps, 4)
         avg_kl = round(running_kl / n_steps, 4)
-        elapsed = round(time.perf_counter() - t0, 1)
+        elapsed = round(prior_elapsed_s + (time.perf_counter() - t0), 1)
         print(
             f"[CoMatch][Fold {fold}] Epoch {epoch}/{cfg.epochs} | "
             f"loss={avg_loss:.4f} (ce={avg_ce:.4f}, kl={avg_kl:.4f}) | "
@@ -878,10 +980,27 @@ def _train_single_fold(
             }
         )
 
+        epoch_delta = extract_comatch_delta_state(net)
         if float(val_metrics["map3"]) >= best_val_map3:
             best_val_map3 = float(val_metrics["map3"])
-            best_delta = extract_comatch_delta_state(net)
-            _save_delta(best_delta, best_val_map3)
+            _save_delta(epoch_delta, best_val_map3)
+
+        _atomic_torch_save(
+            {
+                "epoch": epoch,
+                "planned_epochs": cfg.epochs,
+                "delta_state_dict": epoch_delta,
+                "optimizer_state_dict": _optimizer_state_to_device(
+                    optimizer.state_dict(), torch.device("cpu")
+                ),
+                "scheduler_state_dict": scheduler.state_dict(),
+                "rng_bit_generator_state": rng.bit_generator.state,
+                "best_val_canonical_map3": best_val_map3,
+                "history": history,
+                "elapsed_s": elapsed,
+            },
+            last_ckpt_path,
+        )
 
     del net, optimizer, scheduler
     _release_vram()
@@ -935,14 +1054,15 @@ def _train_single_fold(
 
     return {
         "fold": fold,
-        "resumed": False,
+        "resumed": resumed_from_epoch,
         "delta_checkpoint": str(delta_path),
+        "last_checkpoint": str(last_ckpt_path),
         "trainable_params": trainable_cnt,
         "total_params": total_cnt,
         "best_val_canonical_map3": best_val_map3,
         "oof_metrics": oof_metrics,
         "train_preprocessing_audit": train_batch.audit_report,
-        "elapsed_s": round(time.perf_counter() - t0, 1),
+        "elapsed_s": round(prior_elapsed_s + (time.perf_counter() - t0), 1),
         "history": history,
     }
 
@@ -1025,6 +1145,7 @@ def run_comatch_5fold_cv(
         fold_dir = output_dir / f"fold_{f}"
         oof_p = fold_dir / "oof_logits.npz"
         test_p = fold_dir / "test_logits.npz"
+        last_ckpt_p = fold_dir / "last_checkpoint.pt"
 
         fold_train_raw = [
             q
@@ -1037,7 +1158,16 @@ def run_comatch_5fold_cv(
             if q.canonical_id is not None and cid_to_fold[q.canonical_id] == f
         ]
 
-        if resume and oof_p.is_file() and test_p.is_file():
+        last_ckpt: dict[str, Any] | None = None
+        if resume and last_ckpt_p.is_file():
+            last_ckpt = torch.load(last_ckpt_p, map_location="cpu", weights_only=False)
+
+        has_fold_outputs = oof_p.is_file() and test_p.is_file()
+        if (
+            resume
+            and has_fold_outputs
+            and (last_ckpt is None or int(last_ckpt.get("epoch", 0)) >= cfg.epochs)
+        ):
             oof_npz = np.load(oof_p, allow_pickle=False)
             oof_map = {
                 str(qid): np.asarray(oof_npz["logits"][idx], dtype=np.float32)
@@ -1072,6 +1202,8 @@ def run_comatch_5fold_cv(
                 fold_dir,
                 cfg,
                 device,
+                resume=resume,
+                resume_ckpt=last_ckpt,
             )
         )
 

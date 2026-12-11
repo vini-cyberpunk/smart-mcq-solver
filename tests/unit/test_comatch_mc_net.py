@@ -671,3 +671,237 @@ def test_train_comatch_cli_parser_defaults() -> None:
         ["--output-dir", "tmp_comatch_out", "--gate-lr", "5e-3"]
     )
     assert custom_args.gate_lr == pytest.approx(5e-3)
+
+
+def test_epoch_checkpoint_atomic_resume_and_extension(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vocab_words = {"evidence"}
+    train_qs: list[MCQQuestion] = []
+    test_qs: list[MCQQuestion] = []
+    cache_entries: list[str] = []
+
+    for idx in range(6):
+        gold = OPTION_LETTERS[idx % 5]
+        topic = f"ep_topic{idx}"
+        vocab_words.add(topic)
+        opts: dict[str, Any] = {
+            opt: f"epchoice{idx}{opt} {topic if opt == gold else f'epwrong{idx}{opt}'}"
+            for opt in OPTION_LETTERS
+        }
+        for v in opts.values():
+            vocab_words.update(v.split())
+        q = MCQQuestion.from_record(
+            {"id": str(idx + 1), "prompt": f"What is {topic}?", **opts, "answer": gold}
+        )
+        train_qs.append(q)
+        cache_entries.append(
+            json.dumps(
+                {
+                    "sig": question_signature(q),
+                    "chunks": [
+                        {
+                            "chunk_id": f"ep_c_{idx}",
+                            "title": topic,
+                            "text": f"{topic} evidence epchoice{idx}{gold}",
+                            "rerank_score": 8.0,
+                        }
+                    ],
+                }
+            )
+        )
+
+    for t_idx in range(2):
+        topic = f"ep_te_topic{t_idx}"
+        vocab_words.add(topic)
+        opts_t: dict[str, Any] = {
+            opt: f"epte{t_idx}{opt} {topic if opt == 'A' else f'eptewrong{t_idx}{opt}'}"
+            for opt in OPTION_LETTERS
+        }
+        for v in opts_t.values():
+            vocab_words.update(v.split())
+        tq = MCQQuestion.from_record(
+            {"id": str(t_idx + 1), "prompt": f"What is {topic}?", **opts_t}
+        )
+        test_qs.append(tq)
+        cache_entries.append(
+            json.dumps(
+                {
+                    "sig": question_signature(tq),
+                    "chunks": [
+                        {
+                            "chunk_id": f"ep_tc_{t_idx}",
+                            "title": topic,
+                            "text": f"{topic} evidence",
+                            "rerank_score": 7.0,
+                        }
+                    ],
+                }
+            )
+        )
+
+    cache_path = tmp_path / "rag_ctx_ep.jsonl"
+    cache_path.write_text("\n".join(cache_entries) + "\n", encoding="utf-8")
+    ctx_cache = RAGContextCache(cache_path)
+
+    tok = _build_offline_tokenizer(sorted(vocab_words))
+    torch.manual_seed(99)
+    base_backbone = _MultiLayerDummyNLIBackbone(hidden_size=16, vocab_size=len(tok.get_vocab()) + 10)
+    base_state = {k: v.clone() for k, v in base_backbone.state_dict().items()}
+
+    def _fresh_backbone(_name: str) -> nn.Module:
+        m = _MultiLayerDummyNLIBackbone(hidden_size=16, vocab_size=len(tok.get_vocab()) + 10)
+        m.load_state_dict(base_state)
+        return m
+
+    monkeypatch.setattr(comatch_mod.AutoTokenizer, "from_pretrained", lambda _n: tok)
+    monkeypatch.setattr(comatch_mod.AutoModelForSequenceClassification, "from_pretrained", _fresh_backbone)
+
+    out_dir = tmp_path / "epoch_resume_cv"
+    cfg_ep1 = CoMatchTrainingConfig(
+        backbone_name="dummy-nli",
+        n_splits=2,
+        epochs=1,
+        keep_last_n_layers=2,
+        top_k_chunks=1,
+        max_length=64,
+        max_window_words=32,
+        grad_accum_steps=1,
+        seed=42,
+    )
+
+    # 1. Run 1 epoch on fold 0 -> saves last_checkpoint.pt + oof_logits.npz + test_logits.npz
+    rep_ep1 = run_comatch_5fold_cv(
+        train_qs,
+        test_qs,
+        ctx_cache,
+        out_dir,
+        config=cfg_ep1,
+        folds=[0],
+        resume=False,
+        expected_test_ids=[q.question_id for q in test_qs],
+    )
+    fold0_dir = out_dir / "fold_0"
+    last_ckpt_path = fold0_dir / "last_checkpoint.pt"
+    assert last_ckpt_path.is_file()
+    assert not (fold0_dir / "last_checkpoint.pt.tmp").exists()
+
+    ckpt1 = torch.load(last_ckpt_path, map_location="cpu", weights_only=False)
+    assert ckpt1["epoch"] == 1
+    assert ckpt1["planned_epochs"] == 1
+    assert len(ckpt1["history"]) == 2  # epoch 0 + epoch 1
+    assert "optimizer_state_dict" in ckpt1
+    assert "scheduler_state_dict" in ckpt1
+    assert "rng_bit_generator_state" in ckpt1
+    for slot in ckpt1["optimizer_state_dict"]["state"].values():
+        for val in slot.values():
+            if isinstance(val, torch.Tensor):
+                assert val.device.type == "cpu"
+
+    ep1_hist = rep_ep1["folds"][0]["history"]
+    assert [h["epoch"] for h in ep1_hist] == [0, 1]
+    oof_before = np.load(fold0_dir / "oof_logits.npz", allow_pickle=False)["logits"].copy()
+
+    # 2. Extend to --epochs 2 --resume: must NOT skip fold 0 even though oof/test exist!
+    # Also spy on AdamW LRs to verify 0.35x smooth extension schedule
+    observed_step_lrs: list[float] = []
+    orig_adamw = torch.optim.AdamW
+
+    class _SpyAdamW(orig_adamw):  # type: ignore[misc]
+        def step(self, closure: Any = None) -> Any:
+            observed_step_lrs.append(float(self.param_groups[0]["lr"]))
+            return super().step(closure)
+
+    monkeypatch.setattr(comatch_mod.torch.optim, "AdamW", _SpyAdamW)
+
+    # Count training forward passes in Epoch 2 (fold 0 has 3 train items -> 3 forwards, NOT 6)
+    train_forwards = {"count": 0}
+    orig_forward = comatch_mod.CoMatchingOptionContrastNet.forward
+
+    def _spy_forward(self_net: Any, *args: Any, **kwargs: Any) -> Any:
+        if self_net.training:
+            train_forwards["count"] += 1
+        return orig_forward(self_net, *args, **kwargs)
+
+    monkeypatch.setattr(comatch_mod.CoMatchingOptionContrastNet, "forward", _spy_forward)
+
+    cfg_ep2 = cfg_ep1.model_copy(update={"epochs": 2})
+    rep_ep2 = run_comatch_5fold_cv(
+        train_qs,
+        test_qs,
+        ctx_cache,
+        out_dir,
+        config=cfg_ep2,
+        folds=[0],
+        resume=True,
+        expected_test_ids=[q.question_id for q in test_qs],
+    )
+    assert rep_ep2["folds"][0]["resumed"] is True
+    ep2_hist = rep_ep2["folds"][0]["history"]
+    assert [h["epoch"] for h in ep2_hist] == [0, 1, 2]
+    assert ep2_hist[:2] == ep1_hist
+    # Only 1 epoch (3 train examples) ran instead of restarting from Epoch 1 (6 examples)
+    assert train_forwards["count"] == 3
+    # First step LR in extended schedule is <= 0.35 * gate_lr (3e-3 -> 1.05e-3)
+    assert observed_step_lrs[0] == pytest.approx(0.35 * cfg_ep2.gate_lr, rel=1e-5)
+
+    ckpt2 = torch.load(last_ckpt_path, map_location="cpu", weights_only=False)
+    assert ckpt2["epoch"] == 2
+    assert ckpt2["planned_epochs"] == 2
+    assert len(ckpt2["history"]) == 3
+
+    oof_after = np.load(fold0_dir / "oof_logits.npz", allow_pickle=False)["logits"]
+    assert not np.allclose(oof_before, oof_after)
+
+    # 3. Re-running at epochs=2 with --resume now skips cleanly without training
+    train_forwards["count"] = 0
+    rep_skip = run_comatch_5fold_cv(
+        train_qs,
+        test_qs,
+        ctx_cache,
+        out_dir,
+        config=cfg_ep2,
+        folds=[0],
+        resume=True,
+        expected_test_ids=[q.question_id for q in test_qs],
+    )
+    assert train_forwards["count"] == 0
+    assert rep_skip["folds"][0]["resumed"] is True
+
+    # 4. Same-horizon mid-run resume (interrupted at epoch 1 of planned_epochs=2 without oof/test)
+    fold1_dir = out_dir / "fold_1"
+    fold1_dir.mkdir(parents=True, exist_ok=True)
+    # Seed fold 1 with epoch-1 checkpoint planned for 2 epochs
+    ckpt_mid = dict(ckpt1)
+    ckpt_mid["planned_epochs"] = 2
+    torch.save(ckpt_mid, fold1_dir / "last_checkpoint.pt")
+    train_forwards["count"] = 0
+    rep_mid = run_comatch_5fold_cv(
+        train_qs,
+        test_qs,
+        ctx_cache,
+        out_dir,
+        config=cfg_ep2,
+        folds=[1],
+        resume=True,
+        expected_test_ids=[q.question_id for q in test_qs],
+    )
+    assert train_forwards["count"] == 3
+    assert [h["epoch"] for h in rep_mid["folds"][0]["history"]] == [0, 1, 2]
+
+    # 5. Legacy completed fold without last_checkpoint.pt skips cleanly even with higher epochs
+    last_ckpt_path.unlink()
+    train_forwards["count"] = 0
+    cfg_ep3 = cfg_ep1.model_copy(update={"epochs": 3})
+    rep_legacy = run_comatch_5fold_cv(
+        train_qs,
+        test_qs,
+        ctx_cache,
+        out_dir,
+        config=cfg_ep3,
+        folds=[0],
+        resume=True,
+        expected_test_ids=[q.question_id for q in test_qs],
+    )
+    assert train_forwards["count"] == 0
+    assert rep_legacy["folds"][0]["resumed"] is True
