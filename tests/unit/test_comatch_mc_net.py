@@ -290,13 +290,38 @@ def test_gradient_flow_llrd_and_kl_distillation() -> None:
         net,
         backbone_lr=2e-5,
         head_lr=1e-4,
+        gate_lr=3e-3,
         llrd=0.90,
         keep_last_n_layers=4,
     )
     lrs = {round(g["lr"], 10) for g in param_groups}
+    assert 3e-3 in lrs
     assert 1e-4 in lrs
     assert 2e-5 in lrs
     assert round(2e-5 * (0.90**3), 10) in lrs
+
+    # Gate/mix scalars must sit in their own gate_lr group with weight_decay=0.0
+    gate_groups = [g for g in param_groups if abs(g["lr"] - 3e-3) < 1e-12]
+    assert len(gate_groups) == 1
+    assert gate_groups[0]["weight_decay"] == 0.0
+    gate_param_ids = {id(p) for p in gate_groups[0]["params"]}
+    expected_gate_params = {
+        net.comatch_gate,
+        net.contrast_gate,
+        net.nli_scale,
+        net.layer_mix_logits,
+    }
+    assert gate_param_ids == {id(p) for p in expected_gate_params}
+
+    # Contrast MLP weights must stay on head_lr (not gate_lr)
+    head_weight_groups = [
+        g for g in param_groups if abs(g["lr"] - 1e-4) < 1e-12 and g["weight_decay"] == 0.01
+    ]
+    assert len(head_weight_groups) == 1
+    head_weight_ids = {id(p) for p in head_weight_groups[0]["params"]}
+    assert id(net.low_rank_proj[0].weight) in head_weight_ids
+    assert id(net.delta_head.weight) in head_weight_ids
+    assert gate_param_ids.isdisjoint(head_weight_ids)
 
     optimizer = torch.optim.AdamW(param_groups)
     pairs = [("Premise word", f"Hyp {o}") for o in OPTION_LETTERS]
@@ -538,6 +563,15 @@ def test_train_test_id_isolation_and_5fold_cv_resume(
     )
 
     # Run fold 0 first, then resume fold 1
+    vram_releases = {"count": 0}
+    orig_release = comatch_mod._release_vram
+
+    def _spy_release() -> None:
+        vram_releases["count"] += 1
+        orig_release()
+
+    monkeypatch.setattr(comatch_mod, "_release_vram", _spy_release)
+
     rep1 = run_comatch_5fold_cv(
         train_qs,
         test_qs,
@@ -550,6 +584,8 @@ def test_train_test_id_isolation_and_5fold_cv_resume(
     )
     assert rep1["completed_folds"] == [0]
     assert "canonical" in rep1["zeroshot_oof"]
+    # Zero-shot precompute + end of fold training + end of fold inference = 3 cleanups
+    assert vram_releases["count"] == 3
 
     rep2 = run_comatch_5fold_cv(
         train_qs,
@@ -620,6 +656,7 @@ def test_train_comatch_cli_parser_defaults() -> None:
     assert args.max_window_words == 240
     assert args.backbone_lr == 2e-5
     assert args.head_lr == 1e-4
+    assert args.gate_lr == 3e-3
     assert args.llrd == 0.90
     assert args.grad_accum_steps == 8
     assert args.warmup_ratio == 0.1
@@ -629,3 +666,8 @@ def test_train_comatch_cli_parser_defaults() -> None:
     assert args.cluster_weight_power == 0.5
     assert args.c1_rank_bonus == 0.15
     assert args.resume is False
+
+    custom_args = mod.build_parser().parse_args(
+        ["--output-dir", "tmp_comatch_out", "--gate-lr", "5e-3"]
+    )
+    assert custom_args.gate_lr == pytest.approx(5e-3)

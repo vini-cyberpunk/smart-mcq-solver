@@ -66,6 +66,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-window-words", type=_positive_int, default=240)
     parser.add_argument("--backbone-lr", type=float, default=2e-5)
     parser.add_argument("--head-lr", type=float, default=1e-4)
+    parser.add_argument("--gate-lr", type=float, default=3e-3)
     parser.add_argument("--llrd", type=float, default=0.90)
     parser.add_argument("--grad-accum-steps", type=_positive_int, default=8)
     parser.add_argument("--warmup-ratio", type=float, default=0.1)
@@ -120,6 +121,7 @@ def main() -> None:
         max_window_words=args.max_window_words,
         backbone_lr=args.backbone_lr,
         head_lr=args.head_lr,
+        gate_lr=args.gate_lr,
         llrd=args.llrd,
         grad_accum_steps=args.grad_accum_steps,
         warmup_ratio=args.warmup_ratio,

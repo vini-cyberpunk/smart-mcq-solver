@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import math
 import time
@@ -61,6 +62,7 @@ class CoMatchTrainingConfig(BaseModel):
     max_window_words: int = Field(default=240, ge=32)
     backbone_lr: float = Field(default=2e-5, gt=0.0)
     head_lr: float = Field(default=1e-4, gt=0.0)
+    gate_lr: float = Field(default=3e-3, gt=0.0)
     llrd: float = Field(default=0.90, gt=0.0, le=1.0)
     grad_accum_steps: int = Field(default=8, ge=1)
     warmup_ratio: float = Field(default=0.1, ge=0.0, lt=1.0)
@@ -381,26 +383,48 @@ def _is_no_decay_param(name: str, param: torch.Tensor) -> bool:
     )
 
 
+_GATE_PARAM_NAMES: frozenset[str] = frozenset(
+    {
+        "comatch_gate",
+        "contrast_gate",
+        "nli_scale",
+        "layer_mix_logits",
+    }
+)
+
+
+def _release_vram() -> None:
+    """Run Python GC and empty CUDA cache to avoid VRAM fragmentation across folds."""
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 def build_llrd_optimizer_param_groups(
     net: CoMatchingOptionContrastNet,
     *,
     backbone_lr: float = 2e-5,
     head_lr: float = 1e-4,
+    gate_lr: float = 3e-3,
     llrd: float = 0.90,
     keep_last_n_layers: int = 4,
     weight_decay: float = 0.01,
 ) -> list[dict[str, Any]]:
-    """Build AdamW param groups with Layer-wise Learning Rate Decay (LLRD) + separate head LR."""
+    """Build AdamW param groups with LLRD, contrast head LR, and dedicated zero-decay gate LR."""
     total_layers = int(getattr(getattr(net.backbone, "config", None), "num_hidden_layers", 12))
     grouped: dict[tuple[float, float], list[torch.Tensor]] = {}
 
     for name, param in net.named_parameters():
         if not param.requires_grad:
             continue
-        wd = 0.0 if _is_no_decay_param(name, param) else weight_decay
-        if not name.startswith("backbone."):
+        if name in _GATE_PARAM_NAMES:
+            lr = gate_lr
+            wd = 0.0
+        elif not name.startswith("backbone."):
             lr = head_lr
+            wd = 0.0 if _is_no_decay_param(name, param) else weight_decay
         else:
+            wd = 0.0 if _is_no_decay_param(name, param) else weight_decay
             layer_idx = _extract_layer_index(name)
             if layer_idx is not None:
                 depth = max(0, (total_layers - 1) - layer_idx)
@@ -629,8 +653,7 @@ def _ensure_zeroshot_cache(
     np.savez(zs_te_path, ids=np.array(expected_te_ids), logits=te_logits)
 
     del net, backbone
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    _release_vram()
     return tr_logits, te_logits
 
 
@@ -713,6 +736,7 @@ def _train_single_fold(
         net,
         backbone_lr=cfg.backbone_lr,
         head_lr=cfg.head_lr,
+        gate_lr=cfg.gate_lr,
         llrd=cfg.llrd,
         keep_last_n_layers=cfg.keep_last_n_layers,
     )
@@ -860,8 +884,7 @@ def _train_single_fold(
             _save_delta(best_delta, best_val_map3)
 
     del net, optimizer, scheduler
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    _release_vram()
 
     best_net, best_tok, _ = load_comatch_delta_checkpoint(delta_path, device=device)
     oof_logits = predict_comatch_logits(
@@ -907,9 +930,8 @@ def _train_single_fold(
     )
     print(f"[CoMatch][Fold {fold}] Complete | OOF={oof_metrics}", flush=True)
 
-    del best_net
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    del best_net, best_tok
+    _release_vram()
 
     return {
         "fold": fold,
