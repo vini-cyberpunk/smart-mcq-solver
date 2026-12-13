@@ -1,4 +1,4 @@
-.PHONY: install dev test lint typecheck audit-data build-index evaluate evaluate-oof serve clean
+.PHONY: install dev test lint typecheck qa audit-data build-index evaluate evaluate-oof ensemble-oof serve clean
 
 UV := uv
 
@@ -36,6 +36,9 @@ evaluate:
 
 evaluate-oof:
 	$(UV) run python scripts/evaluate.py
+
+ensemble-oof:
+	$(UV) run python scripts/ensemble_oof.py --preset 4family
 
 serve:
 	$(UV) run uvicorn mcq_rag.api.app:create_app --factory --host 0.0.0.0 --port 8000

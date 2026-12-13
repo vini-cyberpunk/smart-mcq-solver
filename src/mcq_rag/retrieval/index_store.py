@@ -45,9 +45,18 @@ def compute_corpus_sha256(documents: list[Document]) -> str:
     return h.hexdigest()
 
 
+_DENSE_PASSAGE_FORMAT = "title_colon_text"
+
+
+def format_dense_passage(chunk: Chunk) -> str:
+    """Format chunk text with title prefix to align dense vectors with BM25 and CrossEncoder."""
+    return f"{chunk.title}: {chunk.text}"
+
+
 def _chunk_fingerprint(chunk: Chunk) -> tuple[str, str]:
-    """Return content-verified identity for incremental embedding reuse."""
-    return chunk.chunk_id, hashlib.sha1(chunk.text.encode("utf-8")).hexdigest()
+    """Return title- and content-verified identity for incremental embedding reuse."""
+    passage = format_dense_passage(chunk)
+    return chunk.chunk_id, hashlib.sha1(passage.encode("utf-8")).hexdigest()
 
 
 def _encode_chunks_with_sibling_reuse(
@@ -78,6 +87,7 @@ def _encode_chunks_with_sibling_reuse(
                 sib_manifest.embedding_model != embedder.model_name
                 or sib_manifest.embedding_backend != config.embedding.backend
                 or sib_manifest.passage_prefix != config.embedding.passage_prefix
+                or sib_manifest.dense_passage_format != _DENSE_PASSAGE_FORMAT
                 or sib_manifest.chunker_strategy != config.chunking.strategy
                 or sib_manifest.chunker_params != chunker_params
                 or sib_manifest.embedding_dim != embedder.dimension
@@ -91,7 +101,10 @@ def _encode_chunks_with_sibling_reuse(
                 cached_vectors.setdefault(_chunk_fingerprint(sc), vec)
 
     if not cached_vectors:
-        return embedder.encode_passages([c.text for c in chunks], show_progress=show_progress)
+        return embedder.encode_passages(
+            [format_dense_passage(c) for c in chunks],
+            show_progress=show_progress,
+        )
 
     missing_indices: list[int] = []
     reused = 0
@@ -105,7 +118,7 @@ def _encode_chunks_with_sibling_reuse(
             missing_indices.append(idx)
 
     if missing_indices:
-        new_texts = [chunks[i].text for i in missing_indices]
+        new_texts = [format_dense_passage(chunks[i]) for i in missing_indices]
         new_embs = embedder.encode_passages(new_texts, show_progress=show_progress)
         for out_idx, vec in zip(missing_indices, new_embs, strict=True):
             out[out_idx] = vec
@@ -164,6 +177,7 @@ class IndexStore:
             chunker_params=config.chunking.model_dump(),
             num_documents=len(documents),
             num_chunks=len(chunks),
+            dense_passage_format=_DENSE_PASSAGE_FORMAT,
         )
 
         save_documents_jsonl(documents, target_dir / "documents.jsonl")

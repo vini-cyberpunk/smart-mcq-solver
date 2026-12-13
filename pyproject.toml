@@ -3,7 +3,7 @@ requires = ["hatchling>=1.25.0"]
 build-backend = "hatchling.build"
 
 [project]
-name = "rag-mcq-solver"
+name = "smart-mcq-solver"
 version = "0.2.0"
 description = "Evaluation-Driven Retrieval-Augmented Generation for Multiple-Choice Question Answering"
 readme = "README.md"
@@ -64,6 +64,11 @@ training = [
 
 [project.scripts]
 mcq-rag = "mcq_rag.cli:app"
+
+[project.urls]
+Homepage = "https://github.com/vini-cyberpunk/smart-mcq-solver"
+Repository = "https://github.com/vini-cyberpunk/smart-mcq-solver"
+Issues = "https://github.com/vini-cyberpunk/smart-mcq-solver/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mcq_rag"]

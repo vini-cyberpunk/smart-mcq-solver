@@ -27,7 +27,12 @@ from mcq_rag.generation.providers import (
     GroqProvider,
     OpenAICompatibleProvider,
 )
-from mcq_rag.reranking.reranker import ContextAssembler, LexicalOverlapReranker, apply_reranking
+from mcq_rag.reranking.reranker import (
+    ContextAssembler,
+    CrossEncoderReranker,
+    LexicalOverlapReranker,
+    apply_reranking,
+)
 from mcq_rag.schemas import Chunk, MCQPrediction, MCQQuestion, RetrievedChunk
 
 
@@ -464,3 +469,75 @@ def test_gemini_transient_503_cools_down_and_recovers_primary() -> None:
     clock["t"] = 450.0  # past 300s cooldown
     r2 = provider.generate([{"role": "user", "content": "q2"}])
     assert r2.model_name == "gemini-3.1-flash-lite"
+
+
+def test_cross_encoder_reranker_cpu_safe_and_cuda_fp16(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    import numpy as np
+    import torch
+
+    calls: list[dict[str, object]] = []
+
+    class FakeCrossEncoder:
+        def __init__(self, model_name: str, device: str | None = None) -> None:
+            self.model_name = model_name
+            self.device = device
+            self.half_called = False
+
+        def half(self) -> FakeCrossEncoder:
+            self.half_called = True
+            return self
+
+        def predict(
+            self,
+            pairs: list[tuple[str, str]],
+            batch_size: int = 32,
+            show_progress_bar: bool = False,
+        ) -> np.ndarray:
+            calls.append({"device": self.device, "batch_size": batch_size, "n_pairs": len(pairs)})
+            return np.linspace(0.9, 0.1, len(pairs), dtype=np.float32)
+
+    monkeypatch.setitem(sys.modules, "sentence_transformers", SimpleNamespace(CrossEncoder=FakeCrossEncoder))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+    # Even if use_fp16=True is requested on CPU, CPU stays FP32-safe
+    cpu_rr = CrossEncoderReranker("BAAI/bge-reranker-v2-m3", use_fp16=True, batch_size=16)
+    assert cpu_rr.device == "cpu"
+    assert cpu_rr.use_fp16 is False
+    assert cpu_rr.model.half_called is False
+
+    c1 = Chunk(chunk_id="d1_c0", doc_id="d1", title="Spin valve", chunk_index=0, text="GMR device.", word_count=2)
+    c2 = Chunk(chunk_id="d2_c0", doc_id="d2", title="Other", chunk_index=0, text="Irrelevant.", word_count=1)
+    cands = [
+        RetrievedChunk(chunk=c1, score=1.0, rank=1, retriever_name="hybrid"),
+        RetrievedChunk(chunk=c2, score=0.5, rank=2, retriever_name="hybrid"),
+    ]
+    out_cpu = cpu_rr.rerank_dual("spin valve", "spin valve gmr", cands, clean_weight=0.55)
+    assert len(out_cpu) == 2
+    assert calls[-1]["batch_size"] == 16
+
+    # On CUDA, half precision and autocast path are activated cleanly
+    autocast_devices: list[str] = []
+
+    class DummyAutocast:
+        def __init__(self, device_type: str, **kwargs: object) -> None:
+            del kwargs
+            autocast_devices.append(device_type)
+
+        def __enter__(self) -> None:
+            return None
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.amp, "autocast", DummyAutocast)
+
+    cuda_rr = CrossEncoderReranker("BAAI/bge-reranker-v2-m3", batch_size=24)
+    assert cuda_rr.device == "cuda"
+    assert cuda_rr.use_fp16 is True
+    assert cuda_rr.model.half_called is True
+    out_cuda = cuda_rr.rerank("spin valve", cands)
+    assert len(out_cuda) == 2
+    assert autocast_devices == ["cuda"]

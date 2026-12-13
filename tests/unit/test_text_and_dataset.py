@@ -14,6 +14,7 @@ from mcq_rag.utils.text import (
     build_search_query,
     extract_wiki_search_queries,
     strip_prompt_wrappers,
+    tokenize_lexical,
 )
 
 
@@ -68,6 +69,48 @@ def test_extract_wiki_search_queries_adds_keyword_fallback() -> None:
     assert "Martin" in queries[0]
     assert "Heidegger" in queries[0]
     assert queries[-1].startswith("What is Martin Heidegger")
+
+
+def test_extract_wiki_search_queries_preserves_tail_entities_and_quotes() -> None:
+    c021_prompt = (
+        "Which of the following statements accurately describes the blocking temperature "
+        "of an antiferromagnetic layer in a spin valve?"
+    )
+    queries = extract_wiki_search_queries(c021_prompt, extra_terms=["aligned", "loses"])
+    assert "spin" in queries[0].lower() and "valve" in queries[0].lower()
+    assert "statements" not in queries[0].lower()
+    assert any("spin valve" in q.lower() for q in queries)
+
+    c063_prompt = (
+        "What is the estimated redshift of CEERS-93316, a candidate high-redshift galaxy "
+        "observed by the James Webb Space Telescope?"
+    )
+    jwst_queries = extract_wiki_search_queries(c063_prompt)
+    assert "James" in jwst_queries[0] and "Telescope" in jwst_queries[0]
+    assert "James Webb Space Telescope" in jwst_queries
+
+    c017_prompt = 'Who proposed the concept of "maximal acceleration"?'
+    quoted_queries = extract_wiki_search_queries(c017_prompt)
+    assert '"maximal acceleration"' in quoted_queries
+
+    # Even with tight explicit max_terms=6, tail entity terms remain covered
+    tight_queries = extract_wiki_search_queries(c021_prompt, max_terms=6)
+    assert any("valve" in q.lower() for q in tight_queries)
+
+
+def test_tokenize_lexical_normalizes_hyphens_and_preserves_greek_math() -> None:
+    # U+2010..U+2012 and U+2043 normalize to ASCII hyphen without splitting exponents
+    c054_tokens = tokenize_lexical("d = 3.1\u00b710\u201112 m/V in AT\u2010cut quartz\u2012x and y\u2043z")
+    assert "10-12" in c054_tokens
+    assert "m/v" in c054_tokens
+    assert "at-cut" in c054_tokens
+    assert "quartz-x" in c054_tokens
+    assert "y-z" in c054_tokens
+
+    # Greek letters (including combining hat on rho) and math/physics symbols are preserved
+    sci_tokens = tokenize_lexical("Operator \u03c1\u0302, \u03bc, |\u03a8\u27e9, TGF-\u03b2, {i} \u2192 {j}, 5\u221a100 \u2248 2.512")
+    for expected in ("\u03c1", "\u03bc", "\u03c8", "tgf-\u03b2", "\u2192", "\u221a", "\u2248"):
+        assert expected in sci_tokens
 
 
 def test_canonical_clustering_and_grouped_folds_prevent_leakage() -> None:

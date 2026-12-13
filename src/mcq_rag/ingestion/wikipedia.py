@@ -199,10 +199,12 @@ class WikipediaIngestor:
                 prompt_text = q.clean_prompt or strip_prompt_wrappers(q.prompt)
                 contrast_str = build_search_query(q, mode="option_contrast")
                 base_set = set(tokenize_lexical(prompt_text))
-                extra_terms = [t for t in tokenize_lexical(contrast_str) if t not in base_set]
+                extra_terms = [
+                    t for t in tokenize_lexical(contrast_str) if t not in base_set and not t.isdigit()
+                ]
                 search_candidates = extract_wiki_search_queries(
                     prompt_text,
-                    extra_terms=extra_terms[:4],
+                    extra_terms=extra_terms[:6],
                 )
                 primary_q = prompt_text.strip()
                 if primary_q in seen_questions:
@@ -224,13 +226,13 @@ class WikipediaIngestor:
                     docs_by_id[did].title for did in existing_ids if did in docs_by_id
                 ]
                 try:
-                    # Pool top-2 hits across entity keywords, full sentence fallback, and option context
-                    ordered_cands = (
-                        [search_candidates[0], search_candidates[-1], *search_candidates[1:-1]]
-                        if len(search_candidates) >= 2
-                        else search_candidates
+                    # Search focused entity/quoted/tail queries first ahead of full-sentence fallback
+                    ordered_cands = search_candidates
+                    per_q_limit = (
+                        max(2, min(4, self.config.results_limit // 2))
+                        if len(ordered_cands) >= 2
+                        else self.config.results_limit
                     )
-                    per_q_limit = 2 if len(ordered_cands) >= 2 else self.config.results_limit
                     for candidate_q in ordered_cands:
                         hits = self.search_titles(candidate_q, limit=per_q_limit)
                         for t in hits:
