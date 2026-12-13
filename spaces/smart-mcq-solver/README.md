@@ -6,7 +6,7 @@ colorTo: indigo
 sdk: docker
 app_port: 7860
 pinned: false
-license: mit
+license: gpl-3.0
 ---
 
 # Smart MCQ Solver (Self-Hosted CPU Docker App: Live RAG + 2-Family Ensemble)
