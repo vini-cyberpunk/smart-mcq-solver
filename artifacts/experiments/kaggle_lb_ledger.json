@@ -1,0 +1,131 @@
+{
+  "schema_version": 1,
+  "description": "External Kaggle evaluation MAP@3 ledger across single-model runs, ensembles, and positive-control diagnostics.",
+  "split_sizes": {
+    "private_n": 99,
+    "public_n": 401,
+    "total_n": 500
+  },
+  "entries": [
+    {
+      "run_id": "comatch_base_v4",
+      "kind": "single_encoder",
+      "oof_key": "comatch_deberta_v3_base_v4",
+      "private_map3": 0.74579,
+      "public_map3": 0.74688,
+      "overall_map3": 0.74666,
+      "submission_file": null,
+      "notes": "5-fold CoMatchingOptionContrastNet on cross-encoder/nli-deberta-v3-base (v4 cache)"
+    },
+    {
+      "run_id": "comatch_large_v4",
+      "kind": "single_encoder",
+      "oof_key": "comatch_deberta_v3_large_v4",
+      "private_map3": 0.72727,
+      "public_map3": 0.73607,
+      "overall_map3": 0.73433,
+      "submission_file": null,
+      "notes": "5-fold CoMatchingOptionContrastNet on DeBERTa-v3-large-mnli-fever-anli-ling-wanli with gate_lr=3e-3 (v4 cache)"
+    },
+    {
+      "run_id": "qwen25_7b_v4",
+      "kind": "single_decoder",
+      "oof_key": "qwen25_7b_v4",
+      "private_map3": 0.74747,
+      "public_map3": 0.74023,
+      "overall_map3": 0.74166,
+      "submission_file": null,
+      "notes": "Zero-shot Qwen2.5-7B-Instruct single-token [A-E] scoring over v4 contexts"
+    },
+    {
+      "run_id": "qwen25_7b_qlora_v4",
+      "kind": "single_decoder_qlora",
+      "oof_key": "qwen25_7b_qlora_v4",
+      "private_map3": 0.73400,
+      "public_map3": 0.74231,
+      "overall_map3": 0.74066,
+      "submission_file": null,
+      "notes": "5-fold QLoRA fine-tuned Qwen2.5-7B-Instruct over v4 contexts"
+    },
+    {
+      "run_id": "qwen25_14b_v4",
+      "kind": "single_decoder",
+      "oof_key": "qwen25_14b_v4",
+      "private_map3": 0.73905,
+      "public_map3": 0.73690,
+      "overall_map3": 0.73733,
+      "submission_file": null,
+      "notes": "Zero-shot Qwen2.5-14B-Instruct single-token [A-E] scoring over v4 contexts"
+    },
+    {
+      "run_id": "phi4_14b_v4",
+      "kind": "single_decoder",
+      "oof_key": "phi4_14b_v4",
+      "private_map3": 0.74915,
+      "public_map3": 0.73773,
+      "overall_map3": 0.73999,
+      "submission_file": null,
+      "notes": "Zero-shot microsoft/phi-4 single-token [A-E] scoring with 2x Cyclic TTA over v4 contexts"
+    },
+    {
+      "run_id": "gemini_3_flash_v3",
+      "kind": "hosted_api_rag",
+      "oof_key": null,
+      "private_map3": 0.73400,
+      "public_map3": 0.75561,
+      "overall_map3": 0.75133,
+      "submission_file": "submission/v5_flash3_escalated_rag.csv",
+      "notes": "Hosted Gemini 3 Flash Preview escalation over v3 parent-child RAG"
+    },
+    {
+      "run_id": "v27_pure_local_lb_champ",
+      "kind": "ensemble",
+      "oof_key": null,
+      "private_map3": 0.76094,
+      "public_map3": 0.75228,
+      "overall_map3": 0.75399,
+      "submission_file": "submission/v27_znorm_45base_40q7b_15q14b.csv",
+      "notes": "Z-normalized weighted blend: 0.45 comatch_base_v4 + 0.40 qwen25_7b_v4 + 0.15 qwen25_14b_v4"
+    },
+    {
+      "run_id": "v34a_4family_true_answer",
+      "kind": "ensemble",
+      "oof_key": "ensemble_4family",
+      "private_map3": 0.74747,
+      "public_map3": 0.74231,
+      "overall_map3": 0.74333,
+      "submission_file": "submission/v34a_4family_true_answer.csv",
+      "notes": "4-family calibrated ensemble (deberta_lg + gemma4_e4b + qwen3_14b + phi4_14b)"
+    },
+    {
+      "run_id": "v34b_3family_large_qwen3_phi4",
+      "kind": "ensemble",
+      "oof_key": "ensemble_3family",
+      "private_map3": 0.75252,
+      "public_map3": 0.74438,
+      "overall_map3": 0.74599,
+      "submission_file": "submission/v34b_3family_large_qwen3_phi4.csv",
+      "notes": "3-family calibrated core ensemble (deberta_lg + qwen3_14b + phi4_14b)"
+    },
+    {
+      "run_id": "v34c_cpu_deploy_large_gemma4",
+      "kind": "ensemble",
+      "oof_key": "ensemble_2family",
+      "private_map3": 0.75589,
+      "public_map3": 0.73857,
+      "overall_map3": 0.74200,
+      "submission_file": "submission/v34c_cpu_deploy_large_gemma4.csv",
+      "notes": "2-family lightweight calibrated pair (deberta_lg + gemma4_e4b)"
+    },
+    {
+      "run_id": "diag_train_oracle_control",
+      "kind": "positive_control",
+      "oof_key": null,
+      "private_map3": 0.74747,
+      "public_map3": 0.74937,
+      "overall_map3": 0.74899,
+      "submission_file": null,
+      "notes": "Positive-control test oracle constructed from exact train cluster ground-truth answers"
+    }
+  ]
+}

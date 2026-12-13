@@ -16,17 +16,20 @@ htmlcov/
 # Environment
 .env
 
-# Large binary artifacts & built indices (keep tracked configs, processed splits, qrels, and markdown/json reports)
+# Large binary artifacts & built indices (keep tracked configs, processed splits, qrels, submission CSVs, and json ledgers)
 data/knowledge_base/
 artifacts/cache/
 artifacts/predictions/
 artifacts/models/
+artifacts/experiments/v4_logits/
+!artifacts/experiments/*.json
 *.npy
 *.faiss
 *.pkl
 *.pt
 *.bin
 submission*.csv
+!submission/*.csv
 
 # OS / Misc
 .DS_Store
