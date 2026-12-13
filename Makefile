@@ -15,13 +15,13 @@ test-all:
 	$(UV) run pytest tests/
 
 lint:
-	$(UV) run ruff check src tests scripts
+	$(UV) run ruff check src tests scripts spaces/smart-mcq-solver
 
 format:
-	$(UV) run ruff format src tests scripts
+	$(UV) run ruff format src tests scripts spaces/smart-mcq-solver
 
 typecheck:
-	$(UV) run mypy src
+	$(UV) run mypy src spaces/smart-mcq-solver/rag_engine.py spaces/smart-mcq-solver/model_engine.py spaces/smart-mcq-solver/deploy.py spaces/smart-mcq-solver/app.py
 
 qa: lint typecheck test
 

@@ -7,7 +7,7 @@
 
 Pure-local hybrid Wikipedia Parent-Child RAG, custom `CoMatchingOptionContrastNet` NLI cross-encoders, and 4-bit open-weights decoders calibrated via strictly nested 5-fold ensembling for five-option scientific MCQ ranking (`0.9867` nested canonical OOF MAP@3, `100.0%` Top-3 Recall, `0` runtime API calls).
 
-[Technical Report](docs/TECHNICAL_REPORT.md) | [EDA Notebook](notebooks/exploration/01_data_forensics_and_eda.ipynb) | [Evaluation Audit](notebooks/experiments/02_error_analysis_and_evaluation_audit.ipynb) | [HF Model Weights](https://huggingface.co/vini-cyberpunk/smart-mcq-comatch-deberta-v3) | Live Demo (HF Spaces — Deploying Next)
+[Technical Report](docs/TECHNICAL_REPORT.md) | [EDA Notebook](notebooks/exploration/01_data_forensics_and_eda.ipynb) | [Evaluation Audit](notebooks/experiments/02_error_analysis_and_evaluation_audit.ipynb) | [HF Model Weights](https://huggingface.co/vini-cyberpunk/smart-mcq-comatch-deberta-v3) | [Self-Hosted Docker App](spaces/smart-mcq-solver/README.md)
 
 ---
 
@@ -55,6 +55,7 @@ flowchart LR
 | CoMatch 5-Fold FP16 Delta Checkpoints (`Base` & `Large`) | [HF Model Repository (`vini-cyberpunk/smart-mcq-comatch-deberta-v3`)](https://huggingface.co/vini-cyberpunk/smart-mcq-comatch-deberta-v3) | Public |
 | Pre-Retrieved `v4` Wikipedia Contexts (`665` SHA-256 signatures) | [HF Dataset (`vini-cyberpunk/smart-mcq-rag-contexts-v4`)](https://huggingface.co/datasets/vini-cyberpunk/smart-mcq-rag-contexts-v4) | Private (rebuildable via [build_rag_cache_v4.py](scripts/build_rag_cache_v4.py)) |
 | External Competition Leaderboard Ledger | [kaggle_lb_ledger.json](artifacts/experiments/kaggle_lb_ledger.json) & [submission/README.md](submission/README.md) | Public (Git) |
+| Self-Hosted Pure-Local CPU Docker App (`v34c` + MediaWiki RAG) | [spaces/smart-mcq-solver/](spaces/smart-mcq-solver/README.md) (`Streamlit` on port `7860`) | Local Docker (Free CPU, `16 GB` RAM) |
 
 ---
 
@@ -70,7 +71,11 @@ make qa
 # 3. Reproduce strictly nested 5-fold calibration & simplex weights from cached v4 logits
 make ensemble-oof
 
-# 4. Run CoMatch 5-fold training or decoder 2x Cyclic TTA scoring on GPU
+# 4. Launch self-hosted pure-local CPU Streamlit Docker app (port 7860, 16 GB RAM, 0 paid APIs)
+docker build -t smart-mcq-solver spaces/smart-mcq-solver
+docker run --rm -p 7860:7860 smart-mcq-solver
+
+# 5. Run CoMatch 5-fold training or decoder 2x Cyclic TTA scoring on GPU
 uv run python scripts/train_comatch_mc_net.py --config configs/experiments/kb_retrieval_v4.yaml --output-dir artifacts/models/comatch_deberta_v3_large_v4 --backbone MoritzLaurer/DeBERTa-v3-large-mnli-fever-anli-ling-wanli --backbone-lr 1.2e-5 --head-lr 5e-4 --gate-lr 3e-3 --grad-checkpointing --resume
 uv run python scripts/score_decoder_llm.py --model-name google/gemma-4-E4B-it --output artifacts/experiments/v4_logits/gemma4_e4b_v4_logits.npz
 ```
@@ -103,6 +108,8 @@ smart-mcq-solver/
 │   ├── train_comatch_mc_net.py          # Resumable 5-fold CoMatchingOptionContrastNet trainer
 │   ├── score_decoder_llm.py             # 4-bit causal/multimodal LM scorer with 2x Cyclic TTA
 │   └── ensemble_oof.py                  # Strictly nested L-BFGS-B + SLSQP simplex ensemble CLI
+├── spaces/
+│   └── smart-mcq-solver/                # Self-hosted CPU Docker Streamlit app (v34c INT8 + Gemma-4 Q4_0 + MediaWiki RAG)
 ├── src/mcq_rag/                         # Core RAG package (ingestion, preprocessing, indexing, training, serving)
 ├── submission/
 │   ├── README.md                        # Submission manifest linked to kaggle_lb_ledger.json
