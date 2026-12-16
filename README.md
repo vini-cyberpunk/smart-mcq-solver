@@ -7,6 +7,8 @@
 
 Pure-local hybrid Wikipedia Parent-Child RAG, custom `CoMatchingOptionContrastNet` NLI cross-encoders, and 4-bit open-weights decoders calibrated via strictly nested 5-fold ensembling for five-option scientific MCQ ranking (`0.9867` nested canonical OOF MAP@3, `100.0%` Top-3 Recall, `0` runtime API calls).
 
+*Dataset note:* The underlying dataset originated from the private *Smart MCQ Solver Challenge* (IITM Kaggle InClass).
+
 [Technical Report](docs/TECHNICAL_REPORT.md) | [EDA Notebook](notebooks/exploration/01_data_forensics_and_eda.ipynb) | [Evaluation Audit](notebooks/experiments/02_error_analysis_and_evaluation_audit.ipynb) | [HF Model Weights](https://huggingface.co/vini-cyberpunk/smart-mcq-comatch-deberta-v3) | [Self-Hosted Docker App](spaces/smart-mcq-solver/README.md)
 
 ---
