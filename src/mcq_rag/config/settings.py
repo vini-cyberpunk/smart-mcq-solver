@@ -149,6 +149,7 @@ class AppConfig(BaseModel):
     generation: GenerationConfig = Field(default_factory=GenerationConfig)
     workflow: WorkflowConfig = Field(default_factory=WorkflowConfig)
     evaluation: EvaluationConfig = Field(default_factory=EvaluationConfig)
+    comatch_training: dict[str, Any] = Field(default_factory=dict)
 
     def index_dir(self) -> Path:
         return self.data.knowledge_base_dir / self.data.index_name

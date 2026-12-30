@@ -277,9 +277,20 @@ def load_v4_model_logits(
         oof_p = v4_dir / "artifacts" / "models" / subdir / "canonical_oof_logits.npz"
         tst_p = v4_dir / "artifacts" / "models" / subdir / "test_logits.npz"
         if oof_p.is_file() and tst_p.is_file():
+            oof_npz = np.load(oof_p)
+            tst_npz = np.load(tst_p)
+            for npz, label in ((oof_npz, "oof"), (tst_npz, "test")):
+                for id_key in ("ids", "qids"):
+                    if id_key in npz and label == "oof":
+                        actual_ids = [str(x) for x in npz[id_key]]
+                        if len(actual_ids) != len(rep_qids) or actual_ids != [str(x) for x in rep_qids]:
+                            raise ValueError(f"OOF ID mismatch for model '{key}' in {oof_p}")
+            oof_arr = np.asarray(oof_npz["logits"], dtype=np.float64)
+            if oof_arr.shape[0] != len(rep_qids):
+                raise ValueError(f"OOF row count mismatch for model '{key}': {oof_arr.shape[0]} != {len(rep_qids)}")
             loaded[key] = {
-                "oof": np.asarray(np.load(oof_p)["logits"], dtype=np.float64),
-                "test": np.asarray(np.load(tst_p)["logits"], dtype=np.float64),
+                "oof": oof_arr,
+                "test": np.asarray(tst_npz["logits"], dtype=np.float64),
             }
 
     for key, fname, oof_k in [
@@ -291,8 +302,16 @@ def load_v4_model_logits(
         p = v4_dir / fname
         if p.is_file():
             d = np.load(p)
+            for id_key in ("ids", "qids"):
+                if id_key in d:
+                    actual_ids = [str(x) for x in d[id_key]]
+                    if len(actual_ids) != len(rep_qids) or actual_ids != [str(x) for x in rep_qids]:
+                        raise ValueError(f"OOF ID mismatch for model '{key}' in {p}")
+            oof_arr = np.asarray(d[oof_k], dtype=np.float64)
+            if oof_arr.shape[0] != len(rep_qids):
+                raise ValueError(f"OOF row count mismatch for model '{key}': {oof_arr.shape[0]} != {len(rep_qids)}")
             loaded[key] = {
-                "oof": np.asarray(d[oof_k], dtype=np.float64),
+                "oof": oof_arr,
                 "test": np.asarray(d["test_logits"], dtype=np.float64),
             }
 

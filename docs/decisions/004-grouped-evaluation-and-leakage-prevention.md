@@ -5,7 +5,7 @@
 
 ## Context
 
-Auditing `data/raw/train.csv` (2,000 rows) revealed that the dataset is synthetically expanded from **200 canonical multiple-choice questions** via 6 prompt prefixes, 4 prompt suffixes, and minor synonym substitutions. Cluster sizes range from 3 to 21 rows, with 0 label disagreements within any cluster and a maximum inter-cluster Jaccard similarity of `0.3000`. All 500 rows in `data/raw/test.csv` map to those 200 canonical clusters (`min best Jaccard = 0.8400`), and `test.csv` contains no ground-truth labels.
+Auditing `data/raw/train.csv` (2,000 rows) revealed that the dataset is synthetically expanded from **200 canonical multiple-choice questions** via 6 prompt prefixes, 4 prompt suffixes, and minor synonym substitutions. Cluster sizes range from 3 to 21 rows, with 0 label disagreements within any cluster and a maximum inter-cluster Jaccard similarity of `0.3000`. All 500 rows in `data/raw/test.csv` map to those 200 canonical clusters (`min best Jaccard = 0.8269` per `data/processed/audit_summary.json`), and `test.csv` contains no ground-truth labels.
 
 Previous notebooks applied `drop_duplicates(subset="prompt")` before wrapper normalization and then used random `train_test_split`, leaking variants of every canonical question across train and validation and inflating TF-IDF + LR and BiLSTM validation scores to `1.0`.
 

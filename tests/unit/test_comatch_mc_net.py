@@ -647,25 +647,31 @@ def test_train_comatch_cli_parser_defaults() -> None:
     args = mod.build_parser().parse_args(["--output-dir", "tmp_comatch_out"])
     assert args.config == Path("configs/experiments/kb_retrieval_v4.yaml")
     assert args.context_cache == Path("artifacts/cache/rag_contexts_v4.jsonl")
-    assert args.backbone == "cross-encoder/nli-deberta-v3-base"
     assert args.folds == [0, 1, 2, 3, 4]
-    assert args.epochs == 3
-    assert args.keep_last_n_layers == 4
-    assert args.top_k_chunks == 3
-    assert args.max_length == 512
-    assert args.max_window_words == 240
-    assert args.backbone_lr == 2e-5
-    assert args.head_lr == 1e-4
-    assert args.gate_lr == 3e-3
-    assert args.llrd == 0.90
-    assert args.grad_accum_steps == 8
-    assert args.warmup_ratio == 0.1
-    assert args.label_smoothing == 0.05
-    assert args.beta_kl == 0.25
-    assert args.kl_temperature == 2.0
-    assert args.cluster_weight_power == 0.5
-    assert args.c1_rank_bonus == 0.15
+    # Unset CLI flags stay None so YAML comatch_training overrides apply cleanly
+    assert args.backbone is None
+    assert args.epochs is None
+    assert args.keep_last_n_layers is None
+    assert args.top_k_chunks is None
+    assert args.max_length is None
+    assert args.max_window_words is None
+    assert args.backbone_lr is None
+    assert args.head_lr is None
+    assert args.gate_lr is None
+    assert args.llrd is None
+    assert args.grad_accum_steps is None
+    assert args.warmup_ratio is None
+    assert args.label_smoothing is None
+    assert args.beta_kl is None
+    assert args.kl_temperature is None
+    assert args.cluster_weight_power is None
+    assert args.c1_rank_bonus is None
     assert args.resume is False
+
+    from mcq_rag.config.settings import load_config
+
+    large_cfg, _ = load_config("configs/experiments/comatch_large_v4.yaml")
+    assert "DeBERTa-v3-large" in str(large_cfg.comatch_training.get("backbone_name", ""))
 
     custom_args = mod.build_parser().parse_args(
         ["--output-dir", "tmp_comatch_out", "--gate-lr", "5e-3"]

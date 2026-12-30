@@ -120,8 +120,10 @@ class WikipediaIngestor:
         so full extracts must be requested one title at a time rather than pipe-batched.
         """
         if not titles:
+            self._last_redirects: dict[str, str] = {}
             return []
         docs: list[Document] = []
+        redirects_map: dict[str, str] = {}
         for title in titles:
             payload = self._request_json(
                 {
@@ -134,7 +136,13 @@ class WikipediaIngestor:
                     "format": "json",
                 }
             )
-            pages = payload.get("query", {}).get("pages", {})
+            query_block = payload.get("query", {})
+            for redir in query_block.get("redirects", []):
+                src_t = str(redir.get("from") or "").strip()
+                dst_t = str(redir.get("to") or "").strip()
+                if src_t and dst_t:
+                    redirects_map[src_t] = dst_t
+            pages = query_block.get("pages", {})
             for page_id_str, page in pages.items():
                 if page_id_str.startswith("-") or "missing" in page:
                     continue
@@ -158,6 +166,7 @@ class WikipediaIngestor:
                         text=cleaned,
                     )
                 )
+        self._last_redirects = redirects_map
         return docs
 
     def ingest_questions(
@@ -254,6 +263,9 @@ class WikipediaIngestor:
                             json.dumps({"type": "doc", "document": doc.model_dump()}) + "\n"
                         )
                     # Also bind requested title (handles redirects resolved by MediaWiki)
+                    for src_t, dst_t in getattr(self, "_last_redirects", {}).items():
+                        if src_t not in title_to_doc_id and dst_t in title_to_doc_id:
+                            title_to_doc_id[src_t] = title_to_doc_id[dst_t]
                     for req_t in missing_titles:
                         if req_t not in title_to_doc_id:
                             for doc in new_docs:

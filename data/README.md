@@ -20,7 +20,7 @@ Independent auditing of `data/raw/` (reproducible via `mcq-rag audit-data` / `sc
   2. Four suffix wrappers (`among the listed options.`, `based on the given context.`, `carefully.`, `from the following choices.`).
   3. Minor synonym substitutions across prompts and options (e.g., `essential/important/significant`, `difference/variation/distinction/contrast`, `mechanism/structure/framework`).
 - Within every canonical cluster in `train.csv`, there are **0 answer label disagreements**, and the maximum inter-cluster Jaccard similarity between any two canonical questions is `0.3000`.
-- All 500 rows of `test.csv` map to these 200 canonical clusters (minimum best Jaccard `0.8400`). No test labels exist in this repository, and `test.csv` is **never** used for model selection or validation tuning.
+- All 500 rows of `test.csv` map to these 200 canonical clusters (minimum best Jaccard `0.8269` per `data/processed/audit_summary.json`). No test labels exist in this repository, and `test.csv` is **never** used for model selection or validation tuning.
 
 ## 3. Processed & Evaluation Artifacts
 
